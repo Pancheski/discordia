@@ -5,9 +5,28 @@
 
 let sharedContext: AudioContext | null = null
 
-export function getAudioContext(): AudioContext {
+function resolveAudioContextCtor(): typeof AudioContext | null {
+  if (typeof window === 'undefined') return null
+  return (
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext ||
+    null
+  )
+}
+
+export function getAudioContext(): AudioContext | null {
   if (!sharedContext || sharedContext.state === 'closed') {
-    sharedContext = new AudioContext({ latencyHint: 'interactive' })
+    const Ctor = resolveAudioContextCtor()
+    if (!Ctor) return null
+    try {
+      sharedContext = new Ctor({ latencyHint: 'interactive' })
+    } catch {
+      try {
+        sharedContext = new Ctor()
+      } catch {
+        return null
+      }
+    }
   }
   if (sharedContext.state === 'suspended') {
     void sharedContext.resume().catch(() => undefined)
@@ -24,31 +43,43 @@ export async function closeAudioContext(): Promise<void> {
 }
 
 /**
- * Cria uma faixa de áudio silenciosa. Usada quando o usuário nega o microfone:
- * a chamada de voz é estabelecida mesmo assim e, se ele liberar o microfone
- * depois, apenas trocamos a faixa com `RTCRtpSender.replaceTrack` (sem renegociar).
+ * Cria uma faixa de áudio silenciosa de fallback via `AudioContext` (`createMediaStreamDestination().stream`).
+ * Usada em Smart TVs / Modo Ouvinte quando não há microfone ou quando a permissão é negada:
+ * a chamada WebRTC é estabelecida normalmente e, caso o usuário conecte/libere um microfone depois,
+ * basta trocar a faixa com `RTCRtpSender.replaceTrack` sem renegociar.
+ * Retorna `null` com segurança se o navegador da TV não suportar Web Audio MediaStreamDestination.
  */
-export function createSilentStream(): MediaStream {
-  const ctx = getAudioContext()
-  const oscillator = ctx.createOscillator()
-  const gain = ctx.createGain()
-  gain.gain.value = 0
-  const destination = ctx.createMediaStreamDestination()
-  oscillator.connect(gain).connect(destination)
-  oscillator.start()
-  const stream = destination.stream
-  stream.getAudioTracks().forEach((track) => {
-    track.addEventListener('ended', () => {
-      try {
-        oscillator.stop()
-        oscillator.disconnect()
-        gain.disconnect()
-      } catch {
-        /* já parado */
-      }
+export function createSilentStream(): MediaStream | null {
+  try {
+    const ctx = getAudioContext()
+    if (!ctx || typeof ctx.createMediaStreamDestination !== 'function') {
+      return null
+    }
+    const destination = ctx.createMediaStreamDestination()
+    const oscillator = ctx.createOscillator()
+    const gain = ctx.createGain()
+    gain.gain.value = 0
+    oscillator.connect(gain)
+    gain.connect(destination)
+    oscillator.start()
+    const stream = destination.stream
+    stream.getAudioTracks().forEach((track) => {
+      track.enabled = false
+      track.addEventListener?.('ended', () => {
+        try {
+          oscillator.stop()
+          oscillator.disconnect()
+          gain.disconnect()
+        } catch {
+          /* já parado */
+        }
+      })
     })
-  })
-  return stream
+    return stream
+  } catch (err) {
+    console.warn('[WebRTC] createSilentStream indisponível neste navegador, usando fallback recvonly:', err)
+    return null
+  }
 }
 
 /**
@@ -67,6 +98,9 @@ export class LocalSpeakingDetector {
 
   constructor(stream: MediaStream, onChange: (speaking: boolean) => void, threshold = 0.015) {
     const ctx = getAudioContext()
+    if (!ctx) {
+      throw new Error('AudioContext indisponível neste navegador')
+    }
     this.onChange = onChange
     this.threshold = threshold
     this.source = ctx.createMediaStreamSource(stream)

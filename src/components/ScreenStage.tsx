@@ -1,7 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { EyeOff, Film, Maximize2, Minimize2, MonitorUp, VolumeX, Zap } from 'lucide-react'
+import { EyeOff, Film, Maximize2, Minimize2, MonitorUp, Volume2, VolumeX, Zap } from 'lucide-react'
 import type { PeerStats, ScreenSharePreset } from '../types'
 import { VolumeSlider } from './VolumeSlider'
+
+type WebkitDocument = Document & {
+  webkitFullscreenElement?: Element | null
+  webkitExitFullscreen?: () => Promise<void> | void
+}
+
+type WebkitElement = HTMLElement & {
+  webkitRequestFullscreen?: () => Promise<void> | void
+}
+
+function getActiveFullscreenElement(): Element | null {
+  if (typeof document === 'undefined') return null
+  const doc = document as WebkitDocument
+  return doc.fullscreenElement ?? doc.webkitFullscreenElement ?? null
+}
 
 export interface ScreenSource {
   id: string
@@ -30,8 +45,13 @@ export function ScreenStage({
 }: ScreenStageProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const videoRef = useRef<HTMLVideoElement>(null)
+  const [autoplayAudioMuted, setAutoplayAudioMuted] = useState(false)
+  const [nativeFullscreen, setNativeFullscreen] = useState(false)
+  const [pseudoFullscreen, setPseudoFullscreen] = useState(false)
+  const [resolution, setResolution] = useState('')
+  const isFullscreen = nativeFullscreen || pseudoFullscreen
 
-  // 1) Atribuição direta e nativa de srcObject = stream
+  // 1) Atribuição direta e nativa de srcObject = stream (com fallback de autoplay mudo em Smart TVs)
   useEffect(() => {
     const videoEl = videoRef.current
     if (!videoEl) return
@@ -47,11 +67,39 @@ export function ScreenStage({
       videoEl.srcObject = screen.stream
     }
 
-    videoEl.play().catch((err: unknown) => {
-      if (err instanceof DOMException && err.name === 'AbortError') return
-      console.debug('[discordia] video play() aguardando interação:', err)
-    })
-  }, [screen.stream])
+    videoEl.muted = screen.isLocal
+
+    videoEl
+      .play()
+      .then(() => {
+        setAutoplayAudioMuted(false)
+      })
+      .catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === 'AbortError') return
+        // Em Smart TVs (Tizen), vídeos com áudio podem ser bloqueados pelo autoplay:
+        // inicia o vídeo imediatamente silenciado e exibe botão para liberar o som da tela.
+        if (!screen.isLocal) {
+          videoEl.muted = true
+          setAutoplayAudioMuted(true)
+          videoEl.play().catch((retryErr) => {
+            console.debug('[discordia] video play() mudo aguardando interação:', retryErr)
+          })
+          return
+        }
+        console.debug('[discordia] video play() aguardando interação:', err)
+      })
+  }, [screen.stream, screen.isLocal])
+
+  const handleUnlockScreenAudio = useCallback(() => {
+    const videoEl = videoRef.current
+    if (!videoEl || screen.isLocal) return
+    videoEl.muted = false
+    videoEl.volume = Math.max(0, Math.min(1, screen.volume))
+    videoEl
+      .play()
+      .then(() => setAutoplayAudioMuted(false))
+      .catch(() => undefined)
+  }, [screen.isLocal, screen.volume])
 
   // 2) Ajuste nativo de volume diretamente no elemento <video>
   useEffect(() => {
@@ -61,14 +109,29 @@ export function ScreenStage({
     }
   }, [screen.volume, screen.isLocal])
 
-  const [isFullscreen, setIsFullscreen] = useState(false)
-  const [resolution, setResolution] = useState('')
+  useEffect(() => {
+    const onChange = () => {
+      const fsEl = getActiveFullscreenElement()
+      setNativeFullscreen(Boolean(fsEl && (fsEl === containerRef.current || fsEl === videoRef.current)))
+    }
+    document.addEventListener('fullscreenchange', onChange)
+    document.addEventListener('webkitfullscreenchange', onChange)
+    return () => {
+      document.removeEventListener('fullscreenchange', onChange)
+      document.removeEventListener('webkitfullscreenchange', onChange)
+    }
+  }, [])
 
   useEffect(() => {
-    const onChange = () => setIsFullscreen(document.fullscreenElement === containerRef.current)
-    document.addEventListener('fullscreenchange', onChange)
-    return () => document.removeEventListener('fullscreenchange', onChange)
-  }, [])
+    if (!pseudoFullscreen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' || e.key === 'XF86Back') {
+        setPseudoFullscreen(false)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [pseudoFullscreen])
 
   useEffect(() => {
     const video = videoRef.current
@@ -86,35 +149,91 @@ export function ScreenStage({
   }, [screen.stream])
 
   const toggleFullscreen = useCallback(async () => {
-    const el = containerRef.current
+    const el = containerRef.current as WebkitElement | null
     if (!el) return
-    try {
-      if (document.fullscreenElement) {
-        await document.exitFullscreen()
-      } else if (el.requestFullscreen) {
-        await el.requestFullscreen({ navigationUI: 'hide' })
-      } else {
-        const video = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null
-        video?.webkitEnterFullscreen?.()
-      }
-    } catch (err) {
-      console.warn('[discordia] fullscreen', err)
+    const doc = document as WebkitDocument
+
+    if (pseudoFullscreen) {
+      setPseudoFullscreen(false)
+      return
     }
-  }, [])
+
+    const activeFs = getActiveFullscreenElement()
+    if (activeFs) {
+      try {
+        if (doc.exitFullscreen) {
+          await doc.exitFullscreen()
+        } else if (doc.webkitExitFullscreen) {
+          await doc.webkitExitFullscreen()
+        }
+      } catch (err) {
+        console.warn('[discordia] exitFullscreen', err)
+      }
+      return
+    }
+
+    try {
+      if (el.requestFullscreen) {
+        try {
+          await el.requestFullscreen({ navigationUI: 'hide' })
+          return
+        } catch {
+          await el.requestFullscreen()
+          return
+        }
+      }
+      if (el.webkitRequestFullscreen) {
+        await el.webkitRequestFullscreen()
+        return
+      }
+      const video = videoRef.current as (HTMLVideoElement & {
+        webkitEnterFullscreen?: () => void
+        webkitRequestFullscreen?: () => Promise<void> | void
+      }) | null
+      if (video?.webkitRequestFullscreen) {
+        await video.webkitRequestFullscreen()
+        return
+      }
+      if (video?.webkitEnterFullscreen) {
+        video.webkitEnterFullscreen()
+        return
+      }
+      // Fallback garantido para navegadores de Smart TV que bloqueiam a Fullscreen API nativa
+      setPseudoFullscreen(true)
+    } catch (err) {
+      console.warn('[discordia] fullscreen nativo indisponível, ativando modo tela cheia expandido:', err)
+      setPseudoFullscreen(true)
+    }
+  }, [pseudoFullscreen])
 
   return (
     <div
       ref={containerRef}
-      className="stage-fullscreen group relative flex h-full min-h-0 w-full items-center justify-center overflow-hidden rounded-xl bg-black ring-1 ring-white/5"
+      className={`stage-fullscreen group flex items-center justify-center overflow-hidden bg-black ${
+        pseudoFullscreen
+          ? 'fixed inset-0 z-[55] h-screen w-screen rounded-none'
+          : 'relative h-full min-h-0 w-full rounded-xl ring-1 ring-white/5'
+      }`}
       onDoubleClick={toggleFullscreen}
     >
       <video
         ref={videoRef}
         autoPlay
         playsInline
-        muted={screen.isLocal}
+        muted={screen.isLocal || autoplayAudioMuted}
         className="h-full w-full object-contain"
       />
+
+      {autoplayAudioMuted && !screen.isLocal && screen.hasAudio && (
+        <button
+          type="button"
+          onClick={handleUnlockScreenAudio}
+          className="absolute bottom-14 left-1/2 z-20 -translate-x-1/2 inline-flex items-center gap-2 rounded-full bg-dc-green px-4 py-2 text-xs font-extrabold text-white shadow-xl ring-2 ring-white/20 transition hover:brightness-110"
+        >
+          <Volume2 size={15} />
+          <span>Ativar Áudio da Transmissão</span>
+        </button>
+      )}
 
       {!screen.stream && (
         <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-black/80 text-center text-xs text-dc-muted">

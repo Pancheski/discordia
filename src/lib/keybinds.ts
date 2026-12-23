@@ -41,7 +41,7 @@ export function saveKeybinds(shortcuts: KeybindShortcuts): void {
  */
 export function formatAcceleratorDisplay(accel: string): string {
   if (!accel) return 'Nenhum'
-  const isMac = typeof navigator !== 'undefined' && /Mac|iPod|iPhone|iPad/.test(navigator.platform)
+  const isMac = typeof navigator !== 'undefined' && /Mac|iPod|iPhone|iPad/.test(navigator?.platform ?? '')
   return accel
     .split('+')
     .map((part) => {

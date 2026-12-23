@@ -91,6 +91,15 @@ export function VideoMosaic({ items }: VideoMosaicProps) {
     const rect = el.getBoundingClientRect()
     updateSize(rect.width, rect.height)
 
+    if (typeof ResizeObserver === 'undefined') {
+      const onWindowResize = () => {
+        const nextRect = el.getBoundingClientRect()
+        updateSize(nextRect.width, nextRect.height)
+      }
+      window.addEventListener('resize', onWindowResize)
+      return () => window.removeEventListener('resize', onWindowResize)
+    }
+
     const observer = new ResizeObserver((entries) => {
       const entry = entries[0]
       if (!entry) return

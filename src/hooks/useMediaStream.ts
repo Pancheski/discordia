@@ -28,20 +28,24 @@ export function useMediaStream<T extends HTMLMediaElement>(stream: MediaStream |
     tryPlay()
 
     const tracks = stream.getTracks()
-    stream.addEventListener('addtrack', tryPlay)
+    stream.addEventListener?.('addtrack', tryPlay)
     for (const track of tracks) {
-      track.addEventListener('unmute', tryPlay)
+      track.addEventListener?.('unmute', tryPlay)
     }
 
     const onGesture = () => tryPlay()
     window.addEventListener('pointerdown', onGesture, { once: true })
+    window.addEventListener('click', onGesture, { once: true })
+    window.addEventListener('keydown', onGesture, { once: true })
 
     return () => {
-      stream.removeEventListener('addtrack', tryPlay)
+      stream.removeEventListener?.('addtrack', tryPlay)
       for (const track of tracks) {
-        track.removeEventListener('unmute', tryPlay)
+        track.removeEventListener?.('unmute', tryPlay)
       }
       window.removeEventListener('pointerdown', onGesture)
+      window.removeEventListener('click', onGesture)
+      window.removeEventListener('keydown', onGesture)
       if (el.srcObject === stream) el.srcObject = null
     }
   }, [stream])

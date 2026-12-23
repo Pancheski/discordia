@@ -19,6 +19,8 @@ import {
   clamp,
   generateSessionPeerId,
   getOrCreateSessionId,
+  safeLocalGet,
+  safeLocalSet,
   sanitizeName,
   slotPeerId,
   slugifyRoom,
@@ -105,6 +107,7 @@ interface PeerErrorLike {
 export interface RoomManagerCallbacks {
   onChange: (snapshot: RoomSnapshot) => void
   onToast: (kind: ToastKind, message: string) => void
+  onDiagnosticError?: (reason: string) => void
   onChat: (snapshot: ChatSnapshot) => void
   onKicked?: () => void
   onRpsChange: (duel: RpsDuelState | null) => void
@@ -195,8 +198,11 @@ export class RoomManager {
     name: '',
     slot: -1,
     muted: false,
+    isMuted: false,
     deafened: false,
     micAvailable: false,
+    hasMicrophone: false,
+    listenerMode: false,
     speaking: false,
     cameraEnabled: false,
     cameraStream: null,
@@ -234,23 +240,38 @@ export class RoomManager {
   async join(name: string, rawRoom: string): Promise<boolean> {
     const room = slugifyRoom(rawRoom)
     if (!room) {
-      this.toast('error', 'Nome de sala inválido. Use letras e números.')
+      const msg = `Nome de sala inválido ("${String(rawRoom).slice(0, 32)}"). Use letras e números.`
+      this.toast('error', msg)
+      this.reportDiagnostic(msg)
       return false
     }
+
+    const hasWebRTC =
+      typeof window !== 'undefined' &&
+      (typeof window.RTCPeerConnection !== 'undefined' ||
+        typeof (window as unknown as { webkitRTCPeerConnection?: unknown }).webkitRTCPeerConnection !== 'undefined')
+    if (!hasWebRTC) {
+      const proto = typeof window !== 'undefined' ? window.location?.protocol : ''
+      const msg = `Este navegador/TV não expôs WebRTC (RTCPeerConnection indefinido · protocolo ${proto || 'desconhecido'}). Acesse via HTTPS.`
+      this.toast('error', msg)
+      this.reportDiagnostic(msg)
+      return false
+    }
+
     this.room = room
     this.local.name = sanitizeName(name)
     this.status = 'connecting'
     this.emit()
 
-    // 1) Desacopla permissão de mídia da entrada na sala:
-    //    Se o microfone falhar, for recusado ou não existir, inicializa normalmente
-    //    com stream silencioso/mutado e segue para o registro do Peer.
+    // 1) Desacopla completamente a captura de microfone da entrada na sala (Modo Ouvinte / Smart TV):
+    //    Se navigator.mediaDevices?.getUserMedia não existir ou falhar (NotFoundError / NotAllowedError),
+    //    entra normalmente em Modo Ouvinte (isMuted: true, hasMicrophone: false) sem bloquear a conexão.
     try {
       await this.acquireMicrophone(true)
     } catch (err) {
-      console.warn('[WebRTC] Falha ao capturar microfone na entrada, entrando mutado:', err)
+      console.warn('[WebRTC] Falha inesperada ao capturar microfone na entrada, ativando Modo Ouvinte:', err)
       this.useSilentMicrophone()
-      this.toast('warning', 'Microfone desativado ou não detectado')
+      this.toast('info', 'Modo Ouvinte ativado (sem microfone detectado).')
     }
     if (this.destroyed) return false
 
@@ -285,12 +306,10 @@ export class RoomManager {
     }
 
     if (!this.peer || !this.local.peerId) {
-      this.toast(
-        'error',
-        lastError
-          ? `Não foi possível conectar ao servidor de sinalização (${describeError(lastError)}).`
-          : `Não foi possível ingressar na sala "${room}".`,
-      )
+      const detail = lastError ? describeError(lastError) : 'sem resposta do servidor PeerJS'
+      const msg = `Não foi possível entrar na sala "${room}" (${detail}).`
+      this.toast('error', msg)
+      this.reportDiagnostic(msg)
       this.releaseLocalMedia()
       this.status = 'error'
       this.emit()
@@ -322,21 +341,30 @@ export class RoomManager {
     }
     if (this.destroyed) return false
 
-    // Identifica ou reivindica o dono/criador da sala (`ownerId`) no Firebase
-    this.ownerId = await presence.claimRoomOwner(this.room, this.local.peerId)
+    // Identifica ou reivindica o dono/criador da sala (`ownerId`) no Firebase (isolado contra falhas de rede)
+    try {
+      this.ownerId = await presence.claimRoomOwner(this.room, this.local.peerId)
+      if (this.destroyed) return false
+      this.ownerUnsub = presence.watchRoomOwner(this.room, (nextOwnerId) => {
+        if (this.destroyed) return
+        if (this.ownerId !== nextOwnerId) {
+          this.ownerId = nextOwnerId
+          this.emit()
+        }
+      })
+    } catch (err) {
+      console.warn('[WebRTC] Falha ao sincronizar ownerId da sala:', err)
+    }
     if (this.destroyed) return false
-    this.ownerUnsub = presence.watchRoomOwner(this.room, (nextOwnerId) => {
-      if (this.destroyed) return
-      if (this.ownerId !== nextOwnerId) {
-        this.ownerId = nextOwnerId
-        this.emit()
-      }
-    })
 
     // Escuta em tempo real `discordia_rooms/${roomId}/members` via Firebase onValue
-    this.presenceUnsub = presence.watchRoomMembers(this.room, (members) => {
-      this.handlePresenceMembersChanged(members)
-    })
+    try {
+      this.presenceUnsub = presence.watchRoomMembers(this.room, (members) => {
+        this.handlePresenceMembersChanged(members)
+      })
+    } catch (err) {
+      console.warn('[WebRTC] Falha ao iniciar listener de membros da sala:', err)
+    }
     void this.syncPresenceAndDiscover()
     this.discoveryTimer = window.setInterval(() => void this.syncPresenceAndDiscover(), DISCOVERY_INTERVAL_MS)
     this.statsTimer = window.setInterval(() => void this.collectPeerStats(), 1500)
@@ -346,7 +374,7 @@ export class RoomManager {
 
   async switchMicrophone(deviceId: string): Promise<boolean> {
     if (this.destroyed) return false
-    localStorage.setItem('discordia:selected-microphone', deviceId)
+    safeLocalSet('discordia:selected-microphone', deviceId)
     const ok = await this.acquireMicrophone(false, deviceId)
     this.emit()
     return ok
@@ -354,7 +382,7 @@ export class RoomManager {
 
   async switchCamera(deviceId: string): Promise<void> {
     if (this.destroyed) return
-    localStorage.setItem('discordia:selected-camera', deviceId)
+    safeLocalSet('discordia:selected-camera', deviceId)
     if (this.cameraStream) {
       this.stopCamera(true)
       await this.startCamera(deviceId)
@@ -371,6 +399,7 @@ export class RoomManager {
     if (!track) return
     track.enabled = !track.enabled
     this.local.muted = !track.enabled
+    this.local.isMuted = this.local.muted
     if (this.local.muted) this.local.speaking = false
     // Se estava ensurdecido e desmutou o microfone, desfaz o ensurdecer
     if (!this.local.muted && this.local.deafened) {
@@ -393,15 +422,17 @@ export class RoomManager {
         track.enabled = false
       }
       this.local.muted = true
+      this.local.isMuted = true
       this.local.speaking = false
       playUiSfx('mute')
     } else {
-      // Ao desensurdecer: desmuta o microfone se disponível
+      // Ao desensurdecer: desmuta o microfone apenas se houver microfone real disponível
       if (this.local.micAvailable) {
         const track = this.micStream?.getAudioTracks()[0]
         if (track) {
           track.enabled = true
           this.local.muted = false
+          this.local.isMuted = false
         }
       }
       playUiSfx('unmute')
@@ -438,7 +469,7 @@ export class RoomManager {
 
   async startScreenShare(preferredPreset?: ScreenSharePreset): Promise<void> {
     if (this.destroyed || this.screenStream) return
-    const md = navigator.mediaDevices
+    const md = typeof navigator !== 'undefined' ? navigator?.mediaDevices : undefined
     if (!md?.getDisplayMedia) {
       this.toast(
         'error',
@@ -597,13 +628,13 @@ export class RoomManager {
 
   async startCamera(preferredDeviceId?: string): Promise<void> {
     if (this.destroyed || this.cameraStream) return
-    const md = navigator.mediaDevices
+    const md = typeof navigator !== 'undefined' ? navigator?.mediaDevices : undefined
     if (!md?.getUserMedia) {
-      this.toast('error', 'Seu navegador não suporta captura de câmera (getUserMedia).')
+      this.toast('warning', 'Este dispositivo/TV não possui suporte a captura de câmera (getUserMedia).')
       return
     }
 
-    const savedCameraId = preferredDeviceId || localStorage.getItem('discordia:selected-camera') || undefined
+    const savedCameraId = preferredDeviceId || safeLocalGet('discordia:selected-camera') || undefined
 
     let stream: MediaStream
     try {
@@ -1547,36 +1578,64 @@ export class RoomManager {
 
   private async acquireMicrophone(initial: boolean, preferredDeviceId?: string): Promise<boolean> {
     let stream: MediaStream | null = null
-    const md = navigator.mediaDevices
+    const md = typeof navigator !== 'undefined' ? navigator?.mediaDevices : undefined
+    const savedMicId = preferredDeviceId || safeLocalGet('discordia:selected-microphone') || undefined
 
-    const savedMicId = preferredDeviceId || localStorage.getItem('discordia:selected-microphone') || undefined
+    // Dispositivos sem API de mídia (ex.: Smart TV Tizen) entram imediatamente em Modo Ouvinte sem atraso
+    if (!md?.getUserMedia) {
+      this.useSilentMicrophone()
+      if (initial) {
+        this.toast('info', 'Modo Ouvinte ativado (dispositivo sem microfone).')
+      } else {
+        this.toast('warning', 'Este navegador/TV não disponibiliza captura de microfone.')
+      }
+      return false
+    }
 
     try {
-      if (!md?.getUserMedia) {
-        throw new DOMException('getUserMedia indisponível', 'NotFoundError')
+      if (typeof md.enumerateDevices === 'function') {
+        const devices = await md.enumerateDevices().catch(() => [] as MediaDeviceInfo[])
+        if (devices.length > 0 && !devices.some((d) => d.kind === 'audioinput')) {
+          this.useSilentMicrophone()
+          if (initial) {
+            this.toast('info', 'Modo Ouvinte ativado (nenhum microfone conectado).')
+          } else {
+            this.toast('warning', 'Nenhum microfone detectado neste dispositivo.')
+          }
+          return false
+        }
       }
-      const devices = await md.enumerateDevices().catch(() => [] as MediaDeviceInfo[])
-      if (devices.length > 0 && !devices.some((d) => d.kind === 'audioinput')) {
-        throw new DOMException('Nenhum dispositivo de entrada de áudio', 'NotFoundError')
+
+      const requestMic = async () => {
+        try {
+          return await md.getUserMedia({
+            audio: {
+              deviceId: savedMicId ? { ideal: savedMicId } : undefined,
+              echoCancellation: true,
+              noiseSuppression: true,
+              // autoGainControl DESATIVADO evita o bombeamento dinâmico que corta o início/fim das palavras
+              autoGainControl: false,
+              channelCount: 1,
+              sampleRate: 48000,
+              sampleSize: 16,
+            },
+            video: false,
+          })
+        } catch (constraintErr) {
+          const errName = constraintErr instanceof DOMException ? constraintErr.name : ''
+          if (errName === 'OverconstrainedError' || constraintErr instanceof TypeError) {
+            return await md.getUserMedia({ audio: true, video: false })
+          }
+          throw constraintErr
+        }
       }
+
       stream = await Promise.race([
-        md.getUserMedia({
-          audio: {
-            deviceId: savedMicId ? { ideal: savedMicId } : undefined,
-            echoCancellation: true,
-            noiseSuppression: true,
-            // autoGainControl DESATIVADO evita o bombeamento dinâmico que corta o início/fim das palavras
-            autoGainControl: false,
-            channelCount: 1,
-            sampleRate: 48000,
-            sampleSize: 16,
-          },
-          video: false,
-        }),
+        requestMic(),
         new Promise<null>((resolve) => window.setTimeout(() => resolve(null), MIC_ACQUIRE_TIMEOUT_MS)),
       ])
       if (!stream) {
-        throw new DOMException('Tempo esgotado ao solicitar microfone', 'NotAllowedError')
+        throw new Error('Tempo esgotado ao solicitar microfone')
       }
     } catch (err) {
       this.reportMicError(err, initial)
@@ -1590,17 +1649,24 @@ export class RoomManager {
     if (stream) {
       const track = stream.getAudioTracks()[0]
       if (track) {
-        track.contentHint = 'speech'
-        track.addEventListener('ended', () => {
+        try {
+          track.contentHint = 'speech'
+        } catch {
+          /* navegadores antigos podem não suportar contentHint */
+        }
+        track.addEventListener?.('ended', () => {
           if (this.destroyed || this.micStream !== stream) return
-          this.toast('warning', 'Microfone desativado ou não detectado')
+          this.toast('warning', 'Microfone desconectado — Modo Ouvinte ativado.')
           this.useSilentMicrophone()
           this.emit()
         })
       }
       this.swapMicStream(stream)
       this.local.micAvailable = true
+      this.local.hasMicrophone = true
+      this.local.listenerMode = false
       this.local.muted = false
+      this.local.isMuted = false
       this.restartLocalDetector()
       if (!initial) {
         this.toast('success', 'Microfone ativado.')
@@ -1609,30 +1675,44 @@ export class RoomManager {
       return true
     }
 
-    if (!this.micStream) this.useSilentMicrophone()
+    this.useSilentMicrophone()
     return false
   }
 
+  /**
+   * Coloca o cliente em Modo Ouvinte (`isMuted: true`, `hasMicrophone: false`),
+   * utilizando faixa silenciosa do `AudioContext` ou fallback `recvonly` sem stream local.
+   */
   private useSilentMicrophone(): void {
-    this.swapMicStream(createSilentStream())
+    try {
+      this.swapMicStream(createSilentStream())
+    } catch (err) {
+      console.warn('[WebRTC] Falha ao criar stream silencioso, operando sem stream local:', err)
+      this.micStream = null
+    }
     this.local.micAvailable = false
+    this.local.hasMicrophone = false
+    this.local.listenerMode = true
     this.local.muted = true
+    this.local.isMuted = true
     this.local.speaking = false
     this.localDetector?.stop()
     this.localDetector = null
     this.broadcastState()
   }
 
-  private swapMicStream(next: MediaStream): void {
+  private swapMicStream(next: MediaStream | null): void {
     const previous = this.micStream
     this.micStream = next
-    const newTrack = next.getAudioTracks()[0] ?? null
+    const newTrack = next?.getAudioTracks()[0] ?? null
     for (const link of this.links.values()) {
       for (const call of [link.micOut, link.micIn]) {
         const pc = call?.peerConnection as RTCPeerConnection | undefined
-        if (!pc) continue
+        if (!pc || typeof pc.getSenders !== 'function') continue
         const sender = pc.getSenders().find((s) => s.track?.kind === 'audio') ?? pc.getSenders()[0]
-        if (sender) void sender.replaceTrack(newTrack).catch((e) => console.warn('[WebRTC] replaceTrack', e))
+        if (sender && typeof sender.replaceTrack === 'function') {
+          void sender.replaceTrack(newTrack).catch((e) => console.warn('[WebRTC] replaceTrack', e))
+        }
       }
     }
     previous?.getTracks().forEach((t) => t.stop())
@@ -1653,26 +1733,29 @@ export class RoomManager {
   }
 
   private reportMicError(err: unknown, initial: boolean): void {
-    const name = err instanceof DOMException ? err.name : ''
-    console.warn('[WebRTC] Microfone indisponível/recusado:', name || err)
+    const name = err instanceof DOMException ? err.name : (err as { name?: string } | null)?.name ?? ''
+    console.warn('[WebRTC] Microfone indisponível/recusado (entrando em Modo Ouvinte):', name || err)
     if (initial) {
-      this.toast('warning', 'Microfone desativado ou não detectado')
+      this.toast('info', 'Modo Ouvinte ativado (sem microfone disponível).')
       return
     }
     switch (name) {
       case 'NotAllowedError':
+      case 'PermissionDeniedError':
       case 'SecurityError':
-        this.toast('warning', 'Microfone desativado ou não detectado (permissão negada pelo navegador).')
+        this.toast('warning', 'Microfone bloqueado (permissão negada pelo navegador). Mantendo Modo Ouvinte.')
         break
       case 'NotFoundError':
+      case 'DevicesNotFoundError':
       case 'OverconstrainedError':
-        this.toast('warning', 'Microfone desativado ou não detectado.')
+        this.toast('warning', 'Nenhum microfone detectado neste dispositivo.')
         break
       case 'NotReadableError':
+      case 'TrackStartError':
         this.toast('error', 'O microfone está em uso por outro aplicativo ou bloqueado pelo sistema.')
         break
       default:
-        this.toast('warning', 'Microfone desativado ou não detectado')
+        this.toast('warning', 'Microfone indisponível — operando em Modo Ouvinte.')
     }
   }
 
@@ -1884,9 +1967,12 @@ export class RoomManager {
         this.scheduleReconnect()
         return
       }
-      case 'browser-incompatible':
-        this.toast('error', 'Seu navegador não suporta WebRTC.')
+      case 'browser-incompatible': {
+        const msg = `Seu navegador não suporta recursos obrigatórios de WebRTC (${err.message || 'browser-incompatible'}).`
+        this.toast('error', msg)
+        this.reportDiagnostic(msg)
         return
+      }
       case 'webrtc':
         console.warn('[WebRTC] webrtc error:', err.message)
         return
@@ -2381,7 +2467,12 @@ export class RoomManager {
         this.emit()
         this.connectTo(peerId)
       }
-      if (!current.micOut || !current.info.micStream) {
+      const isCallHealthy = (c: MediaConnection | null) => {
+        const pc = c?.peerConnection as RTCPeerConnection | undefined
+        if (!pc) return false
+        return pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed' || pc.connectionState === 'connected'
+      }
+      if (!current.info.micStream && !isCallHealthy(current.micOut) && !isCallHealthy(current.micIn)) {
         this.callPeer(current, 'mic')
       }
       if (this.screenStream && !current.screenOut) {
@@ -2972,16 +3063,26 @@ export class RoomManager {
   private callPeer(link: PeerLink, kind: MediaKind): void {
     const peer = this.peer
     if (!peer || peer.destroyed || peer.disconnected) return
-    if (kind === 'mic' && !this.micStream) {
+    if (kind === 'mic' && !this.micStream && !this.local.listenerMode) {
       this.useSilentMicrophone()
     }
-    const stream =
+    let stream =
       kind === 'mic' ? this.micStream : kind === 'screen' ? this.screenStream : this.cameraStream
+
+    // Em Modo Ouvinte extremo (TV sem microfone e sem suporte a AudioContext.createMediaStreamDestination),
+    // cria um MediaStream vazio para iniciar a oferta PeerJS com offerToReceiveAudio/Video = true.
+    if (kind === 'mic' && !stream && typeof MediaStream !== 'undefined') {
+      try {
+        stream = new MediaStream()
+      } catch {
+        stream = null
+      }
+    }
     if (!stream) return
 
     const callSuffix = kind === 'screen' ? 'screen' : kind === 'camera' ? 'camera' : 'voice'
     const callId = `${this.local.peerId}-${callSuffix}`
-    const call = peer.call(link.id, stream, {
+    const callOptions = {
       metadata: {
         type: callSuffix,
         kind,
@@ -2990,8 +3091,33 @@ export class RoomManager {
         streamType: callSuffix,
         name: this.local.name,
       },
-    })
+      constraints: {
+        offerToReceiveAudio: true,
+        offerToReceiveVideo: true,
+      },
+    } as Parameters<Peer['call']>[2] & {
+      constraints: RTCOfferOptions
+    }
+
+    const call = peer.call(link.id, stream, callOptions)
     if (!call) return
+
+    // Se a chamada de voz iniciou sem faixa de áudio local (Modo Ouvinte puro), garante transceiver recvonly
+    if (kind === 'mic' && stream.getAudioTracks().length === 0) {
+      try {
+        const pc = call.peerConnection as RTCPeerConnection | undefined
+        if (pc && typeof pc.addTransceiver === 'function') {
+          const hasAudioTransceiver =
+            typeof pc.getTransceivers === 'function' &&
+            pc.getTransceivers().some((t) => t.receiver?.track?.kind === 'audio' || t.sender?.track?.kind === 'audio')
+          if (!hasAudioTransceiver) {
+            pc.addTransceiver('audio', { direction: 'recvonly' })
+          }
+        }
+      } catch {
+        /* constraints offerToReceiveAudio já cobre navegadores legados */
+      }
+    }
 
     if (kind === 'mic') {
       if (link.micOut && link.micOut !== call) {
@@ -3120,10 +3246,17 @@ export class RoomManager {
     const link = this.ensureLink(id, meta.name, true)
     this.emit()
 
-    // Chamadas de voz são atendidas com o microfone local; chamadas de tela/câmera nunca tocam no canal de voz
+    // Chamadas de voz são atendidas com o microfone local, stream silenciosa ou call.answer() puro (Modo Ouvinte / TV)
     if (kind === 'mic') {
-      if (!this.micStream) this.useSilentMicrophone()
-      call.answer(this.micStream ?? undefined)
+      if (!this.micStream && !this.local.listenerMode) {
+        this.useSilentMicrophone()
+      }
+      const hasLocalAudioTrack = Boolean(this.micStream && this.micStream.getAudioTracks().length > 0)
+      if (hasLocalAudioTrack && this.micStream) {
+        call.answer(this.micStream)
+      } else {
+        call.answer()
+      }
       if (link.micIn && link.micIn !== call) {
         try {
           link.micIn.close()
@@ -3551,7 +3684,10 @@ export class RoomManager {
 
   /** Chrome 141+ suporta remover o áudio do próprio documento da captura de sistema. */
   private supportsOwnAudioRestriction(): boolean {
-    const supported = navigator.mediaDevices?.getSupportedConstraints?.() as Record<string, boolean> | undefined
+    const supported =
+      typeof navigator !== 'undefined'
+        ? (navigator?.mediaDevices?.getSupportedConstraints?.() as Record<string, boolean> | undefined)
+        : undefined
     return !!supported?.restrictOwnAudio
   }
 
@@ -3579,6 +3715,10 @@ export class RoomManager {
     this.cb.onToast(kind, message)
   }
 
+  private reportDiagnostic(reason: string): void {
+    this.cb.onDiagnosticError?.(reason)
+  }
+
   private readonly handleUnload = () => this.leave()
 
   private emit(): void {
@@ -3592,6 +3732,9 @@ export class RoomManager {
       ownerId: this.ownerId,
       local: {
         ...this.local,
+        isMuted: this.local.muted,
+        hasMicrophone: this.local.micAvailable,
+        listenerMode: !this.local.micAvailable,
         screenStream: this.screenStream,
         cameraStream: this.cameraStream,
         cameraEnabled: !!this.cameraStream,

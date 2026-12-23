@@ -398,7 +398,10 @@ async function toArrayBuffer(raw: unknown): Promise<ArrayBuffer | null> {
     return copy.buffer
   }
   if (raw instanceof Blob) {
-    return await raw.arrayBuffer()
+    if (typeof raw.arrayBuffer === 'function') {
+      return await raw.arrayBuffer()
+    }
+    return await readSlice(raw, 0, raw.size)
   }
   return null
 }

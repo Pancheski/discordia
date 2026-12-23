@@ -51,8 +51,32 @@ export function readSlice(file: Blob, start: number, end: number): Promise<Array
   })
 }
 
+/**
+ * Gera um identificador único seguro compatível com navegadores antigos e Smart TVs (Tizen),
+ * usando `crypto.getRandomValues` (UUID v4) com fallback para `Math.random()` sem depender de `crypto.randomUUID()`.
+ */
+export function safeRandomId(): string {
+  try {
+    const cryptoObj = typeof globalThis !== 'undefined' ? globalThis.crypto : undefined
+    if (cryptoObj && typeof cryptoObj.getRandomValues === 'function') {
+      const bytes = new Uint8Array(16)
+      cryptoObj.getRandomValues(bytes)
+      // Ajusta bits de versão (v4) e variante (RFC 4122)
+      bytes[6] = (bytes[6] & 0x0f) | 0x40
+      bytes[8] = (bytes[8] & 0x3f) | 0x80
+      let hex = ''
+      for (let i = 0; i < 16; i++) {
+        hex += bytes[i].toString(16).padStart(2, '0')
+      }
+      return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
+    }
+  } catch {
+    /* fallback abaixo */
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}-${Math.random().toString(36).slice(2, 10)}`
+}
+
 export function randomId(): string {
-  if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) return crypto.randomUUID()
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+  return safeRandomId()
 }
 

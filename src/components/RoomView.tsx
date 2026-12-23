@@ -4,9 +4,9 @@ import {
   Eye,
   Gamepad2,
   Hash,
+  Headphones,
   Maximize2,
   MessageSquare,
-  MicOff,
   Minimize2,
   MonitorUp,
   PanelLeft,
@@ -39,6 +39,7 @@ import { VideoMosaic } from './VideoMosaic'
 import type { MosaicItem } from './VideoMosaic'
 import { playUiSfx } from '../hooks/useAudioSystem'
 import type { RoomController } from '../hooks/useRoom'
+import { getAudioContext } from '../lib/audio'
 import { loadSavedKeybinds, type KeybindShortcuts } from '../lib/keybinds'
 import { buildRoomLink, copyToClipboard, detectCapabilities } from '../lib/utils'
 import type { AppActivityId, RoomSnapshot, ScreenSharePreset } from '../types'
@@ -123,7 +124,9 @@ export function RoomView({ snapshot, controller }: RoomViewProps) {
   const [desktopPickerOpen, setDesktopPickerOpen] = useState(false)
   const [selectedPresetForPicker, setSelectedPresetForPicker] = useState<ScreenSharePreset>('game')
   const prevMsgCountRef = useRef(chat.messages.length)
-  const screenSupported = useMemo(() => detectCapabilities().screenShare, [])
+  const capabilities = useMemo(() => detectCapabilities(), [])
+  const screenSupported = capabilities.screenShare
+  const micSupported = capabilities.microphone
   const isElectron = typeof window !== 'undefined' && Boolean(window.electron?.isElectron)
 
   const memberNames = useMemo(
@@ -167,6 +170,11 @@ export function RoomView({ snapshot, controller }: RoomViewProps) {
 
   const handleUnlockAudio = useCallback(() => {
     setAutoplayBlocked(false)
+    try {
+      void getAudioContext()?.resume().catch(() => undefined)
+    } catch {
+      /* ignore */
+    }
     setAudioUnlockSignal((n) => n + 1)
   }, [])
 
@@ -316,13 +324,22 @@ export function RoomView({ snapshot, controller }: RoomViewProps) {
   const showingAppOnStage = Boolean(activeStageApp && !showingStreamOnStage)
 
   const handleToggleSpotlightFullscreen = useCallback(async () => {
-    const el = spotlightContainerRef.current
+    const el = spotlightContainerRef.current as
+      | (HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> | void })
+      | null
     if (!el) return
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null
+      webkitExitFullscreen?: () => Promise<void> | void
+    }
     try {
-      if (document.fullscreenElement) {
-        await document.exitFullscreen()
-      } else {
+      if (doc.fullscreenElement || doc.webkitFullscreenElement) {
+        if (doc.exitFullscreen) await doc.exitFullscreen()
+        else if (doc.webkitExitFullscreen) await doc.webkitExitFullscreen()
+      } else if (el.requestFullscreen) {
         await el.requestFullscreen()
+      } else if (el.webkitRequestFullscreen) {
+        await el.webkitRequestFullscreen()
       }
     } catch (err) {
       console.warn('[Spotlight] Falha ao alternar tela cheia:', err)
@@ -330,8 +347,14 @@ export function RoomView({ snapshot, controller }: RoomViewProps) {
   }, [])
 
   const handleExitCameraFocus = useCallback(() => {
-    if (document.fullscreenElement) {
-      void document.exitFullscreen().catch(() => {})
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null
+      webkitExitFullscreen?: () => Promise<void> | void
+    }
+    if (doc.fullscreenElement && doc.exitFullscreen) {
+      void doc.exitFullscreen().catch(() => {})
+    } else if (doc.webkitFullscreenElement && doc.webkitExitFullscreen) {
+      void Promise.resolve(doc.webkitExitFullscreen()).catch(() => {})
     }
     setFocusedStream((prev) => (prev?.type === 'camera' ? null : prev))
     setStagePriority('app')
@@ -339,9 +362,15 @@ export function RoomView({ snapshot, controller }: RoomViewProps) {
 
   const handleTileDoubleClick = useCallback(
     (tileKey: string) => {
+      const doc = document as Document & {
+        webkitFullscreenElement?: Element | null
+        webkitExitFullscreen?: () => Promise<void> | void
+      }
       if (focusedStream?.type === 'camera' && focusedStream.peerId === tileKey && showingCameraOnStage) {
-        if (document.fullscreenElement) {
-          void document.exitFullscreen().catch(() => {})
+        if (doc.fullscreenElement && doc.exitFullscreen) {
+          void doc.exitFullscreen().catch(() => {})
+        } else if (doc.webkitFullscreenElement && doc.webkitExitFullscreen) {
+          void Promise.resolve(doc.webkitExitFullscreen()).catch(() => {})
         } else {
           handleExitCameraFocus()
         }
@@ -358,10 +387,15 @@ export function RoomView({ snapshot, controller }: RoomViewProps) {
 
   useEffect(() => {
     const onFullscreenChange = () => {
-      setIsSpotlightFullscreen(Boolean(document.fullscreenElement))
+      const doc = document as Document & { webkitFullscreenElement?: Element | null }
+      setIsSpotlightFullscreen(Boolean(doc.fullscreenElement || doc.webkitFullscreenElement))
     }
     document.addEventListener('fullscreenchange', onFullscreenChange)
-    return () => document.removeEventListener('fullscreenchange', onFullscreenChange)
+    document.addEventListener('webkitfullscreenchange', onFullscreenChange)
+    return () => {
+      document.removeEventListener('fullscreenchange', onFullscreenChange)
+      document.removeEventListener('webkitfullscreenchange', onFullscreenChange)
+    }
   }, [])
 
   useEffect(() => {
@@ -690,18 +724,24 @@ export function RoomView({ snapshot, controller }: RoomViewProps) {
         )}
 
         {!local.micAvailable && (
-          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-amber-500/25 bg-amber-500/10 px-4 py-1.5 text-xs text-amber-200">
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-sky-500/25 bg-sky-500/10 px-4 py-1.5 text-xs text-sky-100">
             <span className="inline-flex items-center gap-2 font-medium">
-              <MicOff size={14} className="shrink-0 text-amber-400" />
-              <span>Microfone desativado ou não detectado</span>
+              <Headphones size={14} className="shrink-0 text-sky-300" />
+              <span>
+                {micSupported
+                  ? 'Modo Ouvinte ativo (microfone desativado ou não detectado) — você ouve a sala normalmente.'
+                  : 'Modo Ouvinte / TV ativo (sem microfone) — áudio da chamada, tela cheia e Remote Play liberados.'}
+              </span>
             </span>
-            <button
-              type="button"
-              onClick={toggleMute}
-              className="shrink-0 rounded bg-amber-500/20 px-2.5 py-1 text-[11px] font-semibold text-amber-100 ring-1 ring-amber-400/30 transition hover:bg-amber-500/30"
-            >
-              Ativar microfone
-            </button>
+            {micSupported && (
+              <button
+                type="button"
+                onClick={toggleMute}
+                className="shrink-0 rounded bg-sky-500/20 px-2.5 py-1 text-[11px] font-semibold text-sky-100 ring-1 ring-sky-400/30 transition hover:bg-sky-500/30"
+              >
+                Ativar microfone
+              </button>
+            )}
           </div>
         )}
 

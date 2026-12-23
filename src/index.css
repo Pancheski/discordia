@@ -154,8 +154,9 @@
   box-shadow: 0 0 0 2px #5865f2;
 }
 
-/* Vídeo em tela cheia sem bordas */
-.stage-fullscreen:fullscreen {
+/* Vídeo em tela cheia sem bordas (padrão + WebKit/Tizen) */
+.stage-fullscreen:fullscreen,
+.stage-fullscreen:-webkit-full-screen {
   background: #000;
   border-radius: 0;
 }

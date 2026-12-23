@@ -45,7 +45,7 @@ export function Modal({ open, onClose, title, icon, children, footer, widthClass
         aria-modal="true"
         aria-labelledby={labelledBy}
         tabIndex={-1}
-        className={`relative flex max-h-[92dvh] w-full ${widthClass} animate-fade-up flex-col overflow-hidden rounded-xl border border-white/5 bg-dc-dark shadow-2xl shadow-black/60 outline-none`}
+        className={`relative flex max-h-[92vh] w-full ${widthClass} animate-fade-up flex-col overflow-hidden rounded-xl border border-white/5 bg-dc-dark shadow-2xl shadow-black/60 outline-none`}
       >
         <header className="flex items-start gap-3 px-5 pb-3 pt-5">
           {icon && <span className="mt-0.5 shrink-0">{icon}</span>}

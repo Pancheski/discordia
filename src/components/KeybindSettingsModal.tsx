@@ -9,6 +9,7 @@ import {
   saveKeybinds,
   type KeybindShortcuts,
 } from '../lib/keybinds'
+import { safeLocalGet, safeLocalSet } from '../lib/utils'
 
 interface MediaDeviceInfoItem {
   deviceId: string
@@ -38,18 +39,19 @@ export function KeybindSettingsModal({
   const [audioDevices, setAudioDevices] = useState<MediaDeviceInfoItem[]>([])
   const [videoDevices, setVideoDevices] = useState<MediaDeviceInfoItem[]>([])
   const [selectedAudioId, setSelectedAudioId] = useState<string>(() =>
-    typeof window !== 'undefined' ? localStorage.getItem('discordia:selected-microphone') || '' : '',
+    safeLocalGet('discordia:selected-microphone') || '',
   )
   const [selectedVideoId, setSelectedVideoId] = useState<string>(() =>
-    typeof window !== 'undefined' ? localStorage.getItem('discordia:selected-camera') || '' : '',
+    safeLocalGet('discordia:selected-camera') || '',
   )
 
   useEffect(() => {
     if (!open) return
     const enumerate = async () => {
       try {
-        if (!navigator.mediaDevices?.enumerateDevices) return
-        const devs = await navigator.mediaDevices.enumerateDevices()
+        const md = typeof navigator !== 'undefined' ? navigator?.mediaDevices : undefined
+        if (!md?.enumerateDevices) return
+        const devs = await md.enumerateDevices()
         const mics = devs
           .filter((d) => d.kind === 'audioinput')
           .map((d, i) => ({
@@ -76,20 +78,20 @@ export function KeybindSettingsModal({
     if (open) {
       setKeybinds(loadSavedKeybinds())
       setListeningAction(null)
-      setSelectedAudioId(localStorage.getItem('discordia:selected-microphone') || '')
-      setSelectedVideoId(localStorage.getItem('discordia:selected-camera') || '')
+      setSelectedAudioId(safeLocalGet('discordia:selected-microphone') || '')
+      setSelectedVideoId(safeLocalGet('discordia:selected-camera') || '')
     }
   }
 
   const handleSelectAudio = (id: string) => {
     setSelectedAudioId(id)
-    localStorage.setItem('discordia:selected-microphone', id)
+    safeLocalSet('discordia:selected-microphone', id)
     onSwitchMicrophone?.(id)
   }
 
   const handleSelectVideo = (id: string) => {
     setSelectedVideoId(id)
-    localStorage.setItem('discordia:selected-camera', id)
+    safeLocalSet('discordia:selected-camera', id)
     onSwitchCamera?.(id)
   }
 

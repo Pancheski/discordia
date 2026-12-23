@@ -1,5 +1,5 @@
-import { useCallback, useState } from 'react'
-import { ShieldAlert } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { AlertTriangle, ShieldAlert, X } from 'lucide-react'
 import { Lobby } from './components/Lobby'
 import { Modal } from './components/Modal'
 import { RoomPasswordModal } from './components/RoomPasswordModal'
@@ -9,7 +9,7 @@ import { Toasts } from './components/Toasts'
 import { useRoom } from './hooks/useRoom'
 import { useRoomSignaling } from './hooks/useRoomSignaling'
 import { getPresence } from './lib/presence'
-import { slugifyRoom } from './lib/utils'
+import { detectCapabilities, slugifyRoom } from './lib/utils'
 import { clearStoredRoomHash, getStoredRoomHash, hashRoomPassword, safeEqualHash, storeRoomHash } from './utils/crypto'
 
 interface JoinRequest {
@@ -31,10 +31,46 @@ export default function App() {
     }
   }, [])
   const controller = useRoom(handleKicked)
-  const { snapshot, toasts, dismissToast, pushToast, join } = controller
+  const {
+    snapshot,
+    toasts,
+    dismissToast,
+    pushToast,
+    join,
+    diagnosticError,
+    reportDiagnosticError,
+    dismissDiagnosticError,
+  } = controller
   const [joining, setJoining] = useState(false)
   const [roomDisplayName, setRoomDisplayName] = useState<string | undefined>(undefined)
   const [pendingJoin, setPendingJoin] = useState<PendingPasswordJoin | null>(null)
+  const caps = useMemo(() => detectCapabilities(), [])
+
+  // Captura erros globais inesperados em navegadores sem DevTools (ex.: Tizen / Smart TV)
+  useEffect(() => {
+    const onGlobalError = (event: ErrorEvent) => {
+      const msg = event.message || (event.error instanceof Error ? event.error.message : '')
+      if (!msg || /ResizeObserver loop/i.test(msg)) return
+      reportDiagnosticError(`Erro no navegador: ${msg}`)
+    }
+    const onUnhandledRejection = (event: PromiseRejectionEvent) => {
+      const reason = event.reason
+      const msg =
+        reason instanceof Error
+          ? `${reason.name}: ${reason.message}`
+          : typeof reason === 'string'
+            ? reason
+            : ''
+      if (!msg || /AbortError/i.test(msg)) return
+      reportDiagnosticError(`Falha assíncrona: ${msg}`)
+    }
+    window.addEventListener('error', onGlobalError)
+    window.addEventListener('unhandledrejection', onUnhandledRejection)
+    return () => {
+      window.removeEventListener('error', onGlobalError)
+      window.removeEventListener('unhandledrejection', onUnhandledRejection)
+    }
+  }, [reportDiagnosticError])
 
   useRoomSignaling(snapshot, roomDisplayName)
 
@@ -43,16 +79,24 @@ export default function App() {
     async ({ name, room, displayName }: JoinRequest) => {
       setJoining(true)
       setRoomDisplayName(displayName)
-      const ok = await join(name, room)
-      setJoining(false)
-      if (ok) {
-        const targetUrl = `?room=${encodeURIComponent(room)}`
-        if (window.location.search !== targetUrl) {
-          history.replaceState(null, '', targetUrl)
+      try {
+        const ok = await join(name, room)
+        if (ok) {
+          const targetUrl = `?room=${encodeURIComponent(room)}`
+          if (window.location.search !== targetUrl) {
+            history.replaceState(null, '', targetUrl)
+          }
         }
+      } catch (err) {
+        const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(err)
+        const msg = `Erro ao iniciar sala: ${detail}`
+        reportDiagnosticError(msg)
+        pushToast('error', msg)
+      } finally {
+        setJoining(false)
       }
     },
-    [join],
+    [join, pushToast, reportDiagnosticError],
   )
 
   /**
@@ -124,10 +168,13 @@ export default function App() {
       } catch (err) {
         console.warn('[discordia] falha ao validar segurança da sala', err)
         setJoining(false)
-        pushToast('error', err instanceof Error ? err.message : 'Não foi possível verificar a sala. Tente novamente.')
+        const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(err)
+        const msg = `Não foi possível verificar a sala (${detail}).`
+        reportDiagnosticError(msg)
+        pushToast('error', msg)
       }
     },
-    [enterRoom, pushToast],
+    [enterRoom, pushToast, reportDiagnosticError],
   )
 
   const handlePasswordSubmit = useCallback(
@@ -148,8 +195,35 @@ export default function App() {
   const inRoom = snapshot?.status === 'connected'
 
   return (
-    <div className="flex h-dvh flex-col overflow-hidden bg-dc-darkest">
+    <div className="flex h-full flex-col overflow-hidden bg-dc-darkest">
       <TitleBar />
+      {diagnosticError && (
+        <div
+          role="alert"
+          className="z-50 flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-dc-red/50 bg-rose-950/90 px-4 py-2 text-xs text-rose-100 shadow-md"
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2">
+            <AlertTriangle size={15} className="mt-0.5 shrink-0 text-amber-300" />
+            <div className="min-w-0 leading-snug">
+              <span className="font-bold text-white">Diagnóstico na Tela: </span>
+              <span className="break-words font-mono text-[11px] text-rose-100">{diagnosticError}</span>
+              <span className="ml-2 inline-block rounded bg-black/40 px-1.5 py-0.5 font-mono text-[10px] text-rose-200/80">
+                {caps.secureContext ? 'HTTPS' : 'HTTP'} · WebRTC:{caps.webRTC ? 'OK' : 'AUSENTE'} · Mic:
+                {caps.microphone ? 'API' : 'Ouvinte'}
+              </span>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={dismissDiagnosticError}
+            className="inline-flex shrink-0 items-center gap-1 rounded bg-white/10 px-2 py-1 text-[11px] font-semibold text-white transition hover:bg-white/20"
+            aria-label="Fechar diagnóstico"
+          >
+            <X size={13} />
+            <span>Fechar</span>
+          </button>
+        </div>
+      )}
       <div className="relative min-h-0 flex-1 overflow-y-auto">
         {inRoom && snapshot ? (
           <RoomView snapshot={snapshot} controller={controller} />

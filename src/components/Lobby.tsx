@@ -26,6 +26,8 @@ import {
   getRoomFromUrl,
   hasRoomInUrl,
   randomRoomName,
+  safeLocalGet,
+  safeLocalSet,
   slugifyRoom,
 } from '../lib/utils'
 import {
@@ -48,7 +50,7 @@ interface LobbyProps {
 
 export function Lobby({ joining, onJoin, onToast }: LobbyProps) {
   const isElectron = typeof window !== 'undefined' && Boolean(window.electron?.isElectron)
-  const [nickname, setNickname] = useState(() => localStorage.getItem(NICK_KEY) ?? '')
+  const [nickname, setNickname] = useState(() => safeLocalGet(NICK_KEY) ?? '')
   const [roomName, setRoomName] = useState(() => getRoomFromUrl() || randomRoomName())
   const [isInvited] = useState(() => hasRoomInUrl())
   const [mode, setMode] = useState<LobbyMode>('create')
@@ -94,7 +96,7 @@ export function Lobby({ joining, onJoin, onToast }: LobbyProps) {
     e.preventDefault()
     if (!canJoin) return
     const cleanNick = sanitizeUsername(nickname)
-    localStorage.setItem(NICK_KEY, cleanNick)
+    safeLocalSet(NICK_KEY, cleanNick)
     const displayName = sanitizeRoomDisplayName(roomName) || slug
     onJoin(cleanNick, slug, displayName, roomPassword.trim() || undefined)
   }
@@ -105,7 +107,7 @@ export function Lobby({ joining, onJoin, onToast }: LobbyProps) {
       return
     }
     const cleanNick = sanitizeUsername(nickname)
-    localStorage.setItem(NICK_KEY, cleanNick)
+    safeLocalSet(NICK_KEY, cleanNick)
     onJoin(cleanNick, targetSlug, sanitizeRoomDisplayName(displayName) || targetSlug)
   }
 
@@ -335,16 +337,22 @@ export function Lobby({ joining, onJoin, onToast }: LobbyProps) {
           <div className="mt-5 space-y-2">
             {!caps.secureContext && (
               <Warning>
-                Página fora de contexto seguro. Microfone e tela exigem <b>HTTPS</b> ou <b>localhost</b>.
+                Página fora de contexto seguro. Microfone e WebRTC exigem <b>HTTPS</b> ou <b>localhost</b>.
               </Warning>
             )}
+            {caps.secureContext && !caps.webRTC && (
+              <Warning>Este navegador não expôs suporte a WebRTC (RTCPeerConnection).</Warning>
+            )}
             {caps.secureContext && !caps.microphone && (
-              <Warning>Este navegador não oferece acesso ao microfone. Você entrará apenas como ouvinte.</Warning>
+              <Warning>
+                <b>Modo Ouvinte / TV:</b> nenhum microfone detectado neste navegador. Você entrará normalmente para
+                ouvir os amigos, assistir telas e usar controle no Remote Play.
+              </Warning>
             )}
             {caps.secureContext && !caps.screenShare && (
               <Warning>
-                Compartilhamento de tela indisponível neste navegador/dispositivo (comum em celulares). Você ainda pode
-                assistir às transmissões.
+                Compartilhamento de tela indisponível neste dispositivo (comum em Smart TVs e celulares). Você ainda
+                pode assistir às transmissões em tela cheia.
               </Warning>
             )}
           </div>

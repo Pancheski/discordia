@@ -99,9 +99,36 @@ export function sanitizeName(value: unknown): string {
   return sanitizeUsername(value)
 }
 
+/** Acesso seguro ao localStorage (evita crash em Smart TVs / WebViews restritas). */
+export function safeLocalGet(key: string): string | null {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage.getItem(key)
+    }
+  } catch {
+    /* storage bloqueado */
+  }
+  return null
+}
+
+export function safeLocalSet(key: string, value: string): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(key, value)
+    }
+  } catch {
+    /* storage bloqueado / quota */
+  }
+}
+
 export async function copyToClipboard(text: string): Promise<boolean> {
   try {
-    if (navigator.clipboard && window.isSecureContext) {
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator?.clipboard?.writeText &&
+      typeof window !== 'undefined' &&
+      window.isSecureContext
+    ) {
       await navigator.clipboard.writeText(text)
       return true
     }
@@ -109,6 +136,7 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     /* cai no fallback abaixo */
   }
   try {
+    if (typeof document === 'undefined') return false
     const textarea = document.createElement('textarea')
     textarea.value = text
     textarea.setAttribute('readonly', '')
@@ -134,15 +162,24 @@ export function randomRoomName(): string {
 
 export interface MediaCapabilities {
   secureContext: boolean
+  webRTC: boolean
   microphone: boolean
   screenShare: boolean
+  notifications: boolean
 }
 
 export function detectCapabilities(): MediaCapabilities {
-  const md = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined
+  const md = typeof navigator !== 'undefined' ? navigator?.mediaDevices : undefined
+  const hasWebRTC =
+    typeof window !== 'undefined' &&
+    (typeof window.RTCPeerConnection !== 'undefined' ||
+      typeof (window as unknown as { webkitRTCPeerConnection?: unknown }).webkitRTCPeerConnection !== 'undefined')
+  const notif = typeof window !== 'undefined' ? window.Notification : undefined
   return {
-    secureContext: typeof window !== 'undefined' && window.isSecureContext,
-    microphone: !!md?.getUserMedia,
-    screenShare: !!md?.getDisplayMedia,
+    secureContext: typeof window !== 'undefined' && Boolean(window.isSecureContext),
+    webRTC: hasWebRTC,
+    microphone: Boolean(md?.getUserMedia),
+    screenShare: Boolean(md?.getDisplayMedia),
+    notifications: Boolean(notif?.permission),
   }
 }

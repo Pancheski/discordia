@@ -37,8 +37,14 @@ export interface LocalState {
   name: string
   slot: number
   muted: boolean
+  /** Alias explícito de `muted` usado pelo Modo Ouvinte / TV */
+  isMuted: boolean
   deafened: boolean
   micAvailable: boolean
+  /** Alias explícito de `micAvailable` indicando presença real de microfone */
+  hasMicrophone: boolean
+  /** Indica que o participante entrou em Modo Ouvinte (ex.: Smart TV sem microfone) */
+  listenerMode: boolean
   speaking: boolean
   cameraEnabled: boolean
   cameraStream: MediaStream | null

@@ -53,7 +53,15 @@ export function useGamepadCapture(
   }, [onSendState])
 
   useEffect(() => {
-    if (!enabled || typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function') {
+    const getGamepadsFn =
+      typeof navigator !== 'undefined'
+        ? (navigator?.getGamepads?.bind(navigator) ??
+          (navigator as Navigator & { webkitGetGamepads?: () => (Gamepad | null)[] })?.webkitGetGamepads?.bind(
+            navigator,
+          ))
+        : undefined
+
+    if (!enabled || typeof getGamepadsFn !== 'function') {
       return
     }
 
@@ -64,10 +72,16 @@ export function useGamepadCapture(
     let wasConnected = false
 
     const poll = (now: number) => {
-      const pads = navigator.getGamepads ? navigator.getGamepads() : []
+      let pads: ArrayLike<Gamepad | null> = []
+      try {
+        pads = getGamepadsFn() || []
+      } catch {
+        pads = []
+      }
       let activePad: Gamepad | null = null
-      for (const pad of pads) {
-        if (pad && pad.connected) {
+      for (let i = 0; i < pads.length; i++) {
+        const pad = pads[i]
+        if (pad && pad.connected !== false) {
           activePad = pad
           break
         }

@@ -58,8 +58,20 @@ export function useRoom(onKicked?: () => void) {
   const [lastGolfReset, setLastGolfReset] = useState<GolfResetEvent | null>(null)
   const [lastGolfHole, setLastGolfHole] = useState<GolfHoleEvent | null>(null)
   const [remotePlay, setRemotePlay] = useState(INITIAL_REMOTE_PLAY)
+  const [diagnosticError, setDiagnosticError] = useState<string | null>(null)
   const toastIdRef = useRef(0)
   const toastTimers = useRef(new Map<number, number>())
+
+  const dismissDiagnosticError = useCallback(() => {
+    setDiagnosticError(null)
+  }, [])
+
+  const reportDiagnosticError = useCallback((reason: string) => {
+    const trimmed = reason.trim()
+    if (trimmed) {
+      setDiagnosticError(trimmed)
+    }
+  }, [])
 
   const dismissToast = useCallback((id: number) => {
     setToasts((list) => list.filter((t) => t.id !== id))
@@ -99,10 +111,12 @@ export function useRoom(onKicked?: () => void) {
   const join = useCallback(
     async (name: string, room: string): Promise<boolean> => {
       if (managerRef.current) return true
+      setDiagnosticError(null)
       resetRoomState()
       const manager = new RoomManager({
         onChange: setSnapshot,
         onToast: pushToast,
+        onDiagnosticError: reportDiagnosticError,
         onChat: setChat,
         onKicked: () => {
           if (managerRef.current === manager) managerRef.current = null
@@ -120,15 +134,32 @@ export function useRoom(onKicked?: () => void) {
         onRemotePlayChange: setRemotePlay,
       })
       managerRef.current = manager
-      const ok = await manager.join(name, room)
-      if (!ok) {
+      try {
+        const ok = await manager.join(name, room)
+        if (!ok) {
+          manager.leave()
+          if (managerRef.current === manager) managerRef.current = null
+          setSnapshot(null)
+        }
+        return ok
+      } catch (err) {
+        const reason =
+          err instanceof Error
+            ? `${err.name}: ${err.message}`
+            : typeof err === 'string'
+              ? err
+              : JSON.stringify(err)
+        const fullMsg = `Erro inesperado ao entrar na sala: ${reason}`
+        console.error('[discordia] join exception:', err)
+        reportDiagnosticError(fullMsg)
+        pushToast('error', fullMsg)
         manager.leave()
         if (managerRef.current === manager) managerRef.current = null
         setSnapshot(null)
+        return false
       }
-      return ok
     },
-    [pushToast, resetRoomState],
+    [pushToast, reportDiagnosticError, resetRoomState],
   )
 
   const leave = useCallback(() => {
@@ -254,8 +285,18 @@ export function useRoom(onKicked?: () => void) {
     }
   }, [])
 
+  const isMuted = snapshot?.local.isMuted ?? snapshot?.local.muted ?? true
+  const hasMicrophone = snapshot?.local.hasMicrophone ?? snapshot?.local.micAvailable ?? false
+  const isListenerMode = snapshot?.local.listenerMode ?? !hasMicrophone
+
   return {
     snapshot,
+    isMuted,
+    hasMicrophone,
+    isListenerMode,
+    diagnosticError,
+    reportDiagnosticError,
+    dismissDiagnosticError,
     toasts,
     pushToast,
     dismissToast,

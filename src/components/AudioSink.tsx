@@ -53,21 +53,25 @@ export function AudioSink({
     playAudio()
 
     const tracks = stream.getAudioTracks()
-    stream.addEventListener('addtrack', playAudio)
+    stream.addEventListener?.('addtrack', playAudio)
     for (const track of tracks) {
-      track.addEventListener('unmute', playAudio)
+      track.addEventListener?.('unmute', playAudio)
     }
 
     const onUserGesture = () => playAudio()
     window.addEventListener('pointerdown', onUserGesture, { once: true })
+    window.addEventListener('click', onUserGesture, { once: true })
+    window.addEventListener('touchend', onUserGesture, { once: true })
     window.addEventListener('keydown', onUserGesture, { once: true })
 
     return () => {
-      stream.removeEventListener('addtrack', playAudio)
+      stream.removeEventListener?.('addtrack', playAudio)
       for (const track of tracks) {
-        track.removeEventListener('unmute', playAudio)
+        track.removeEventListener?.('unmute', playAudio)
       }
       window.removeEventListener('pointerdown', onUserGesture)
+      window.removeEventListener('click', onUserGesture)
+      window.removeEventListener('touchend', onUserGesture)
       window.removeEventListener('keydown', onUserGesture)
       if (el.srcObject === stream) {
         el.srcObject = null
