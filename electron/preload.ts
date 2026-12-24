@@ -13,6 +13,24 @@ export interface DesktopSourceInfo {
   isScreen: boolean
 }
 
+export type AppUpdateStatus =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'downloading'
+  | 'downloaded'
+  | 'up-to-date'
+  | 'error'
+
+export interface AppUpdateState {
+  status: AppUpdateStatus
+  currentVersion: string
+  version?: string
+  percent?: number
+  message?: string
+  manualDownloadUrl?: string
+}
+
 export interface DiscordiaElectronAPI {
   isElectron: boolean
   platform: string
@@ -20,10 +38,18 @@ export interface DiscordiaElectronAPI {
   releaseGamepad: (slot?: number) => void
   connectGamepadSlot: (slot: number) => void
   disconnectGamepadSlot: (slot: number) => void
+  getCompanionToken: () => Promise<string>
+  ensureCompanionHost: () => Promise<boolean>
   minimizeWindow: () => void
   maximizeWindow: () => void
   closeWindow: () => void
-  // Auto-Update
+  // Auto-Update & App Info
+  getAppVersion: () => Promise<string>
+  checkForUpdates: () => Promise<AppUpdateState>
+  installUpdate: () => void
+  getUpdateState: () => Promise<AppUpdateState>
+  onUpdateState: (callback: (state: AppUpdateState) => void) => () => void
+  openExternalUrl: (url: string) => Promise<boolean>
   restartAndInstallUpdate: () => void
   onUpdateAvailable: (callback: (info: { version?: string }) => void) => () => void
   onUpdateDownloaded: (callback: (info: { version?: string }) => void) => () => void
@@ -58,6 +84,8 @@ const api: DiscordiaElectronAPI = {
       ipcRenderer.send('gamepad:disconnect', slot)
     }
   },
+  getCompanionToken: () => ipcRenderer.invoke('companion:get-token'),
+  ensureCompanionHost: () => ipcRenderer.invoke('companion:ensure-host'),
   minimizeWindow: () => {
     ipcRenderer.send('window:minimize')
   },
@@ -67,9 +95,27 @@ const api: DiscordiaElectronAPI = {
   closeWindow: () => {
     ipcRenderer.send('window:close')
   },
-  // Auto-Update
+  // Auto-Update & App Info
+  getAppVersion: () => ipcRenderer.invoke('app:get-version'),
+  checkForUpdates: () => ipcRenderer.invoke('update:check'),
+  installUpdate: () => {
+    ipcRenderer.send('update:install')
+  },
+  getUpdateState: () => ipcRenderer.invoke('update:get-state'),
+  onUpdateState: (callback) => {
+    if (typeof callback !== 'function') return () => {}
+    const handler = (_event: unknown, state: AppUpdateState) => callback(state)
+    ipcRenderer.on('update:state', handler)
+    return () => {
+      ipcRenderer.removeListener('update:state', handler)
+    }
+  },
+  openExternalUrl: (url: string) => {
+    if (typeof url !== 'string' || !url.trim()) return Promise.resolve(false)
+    return ipcRenderer.invoke('app:open-external', url)
+  },
   restartAndInstallUpdate: () => {
-    ipcRenderer.send('update:restart-and-install')
+    ipcRenderer.send('update:install')
   },
   onUpdateAvailable: (callback) => {
     if (typeof callback !== 'function') return () => {}

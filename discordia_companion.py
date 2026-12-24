@@ -4,11 +4,14 @@ Discordia Host — Agente de Controle Virtual Xbox 360 (System Tray / Background
 ===============================================================================
 
 Roda silenciosamente em segundo plano na bandeja do Windows (System Tray),
-escutando em `ws://127.0.0.1:8765` e emulando até 4 controles Xbox 360 virtuais
-via ViGEmBus (`vgamepad`) para o recurso Remote Play / Jogar Junto do Discordia.
+escutando exclusivamente em `ws://127.0.0.1:8765` e emulando até 4 controles
+Xbox 360 virtuais via ViGEmBus (`vgamepad`) para o Remote Play do Discordia.
 
-Inclui lazy-loading do driver ViGEmBus e auto-instalação de 1 clique sem crashes
-caso o driver ainda não esteja presente no Windows.
+Inclui:
+• Lazy-loading seguro do `vgamepad` (sem import no topo para evitar pop-ups nativos).
+• Verificação real de conexão ao barramento `ViGEmBus` (`driverReady` verdadeiro).
+• Reporte explícito de erros `{ "type": "companion:error", "message": ... }` via WebSocket e log local.
+• Auto-instalação de 1 clique do `ViGEmBusSetup_x64.msi` embutido.
 """
 
 import argparse
@@ -23,9 +26,10 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import websockets
 
@@ -42,35 +46,74 @@ HOST = "127.0.0.1"  # SOMENTE loopback: nunca exponha em 0.0.0.0 (rede local/int
 PORT = 8765
 SINGLE_INSTANCE_MUTEX = "Global\\DiscordiaHostCompanionMutex_v1"
 
-# ─── Proteção contra Cross-Site WebSocket Hijacking (CSWSH) ────────────────
-# Navegadores SEMPRE enviam o header Origin em handshakes WebSocket; qualquer site
-# aberto em outra aba poderia tentar se conectar a ws://127.0.0.1:8765. Só aceitamos
-# origens do Discordia. Conexões sem Origin vêm de processos locais (ex.: processo
-# principal do Electron), que não são vetor de CSWSH.
-# Origens extras podem ser liberadas via env DISCORDIA_ALLOWED_ORIGINS (separadas por vírgula).
+# ─── Validação de Origin (Defesa em profundidade junto ao bind estrito 127.0.0.1) ─
+# Permite conexões locais legítimas do Electron (Origin ausente, "null", file://, app://),
+# servidores locais de desenvolvimento (http://localhost, http://127.0.0.1) e deploys Vercel.
 ALLOWED_ORIGIN_EXACT = {
+    "",
+    "null",
     "file://",
+    "app://",
     "app://discordia",
-    "https://discordia-seven.vercel.app",
-    "https://discordia-pancheski1.vercel.app",
 } | {o.strip().rstrip("/") for o in os.environ.get("DISCORDIA_ALLOWED_ORIGINS", "").split(",") if o.strip()}
+
 ALLOWED_ORIGIN_PATTERNS = [
-    # Dev local (Vite / preview) em qualquer porta
-    re.compile(r"^http://(localhost|127\.0\.0\.1)(:\d{1,5})?$"),
-    # Protocolo customizado Electron
-    re.compile(r"^app://[a-z0-9._-]+$"),
-    # Domínio oficial do Discordia na Vercel (produção e previews do projeto)
-    re.compile(r"^https://discordia(?:-[a-z0-9-]+)?\.vercel\.app$"),
+    re.compile(r"^file://.*$", re.IGNORECASE),
+    re.compile(r"^app://[a-z0-9._-]*$", re.IGNORECASE),
+    re.compile(r"^https?://(localhost|127\.0\.0\.1)(:\d{1,5})?$", re.IGNORECASE),
+    re.compile(r"^https://([a-z0-9-]+\.)*vercel\.app$", re.IGNORECASE),
 ]
-# Origem "null" (iframes sandbox, data:) é deliberadamente BLOQUEADA: qualquer site pode gerá-la.
+
+TRUSTED_WEB_ORIGIN_PATTERNS = [
+    re.compile(r"^https?://(localhost|127\.0\.0\.1)(:\d{1,5})?$", re.IGNORECASE),
+    re.compile(r"^https://([a-z0-9-]+\.)*vercel\.app$", re.IGNORECASE),
+]
 
 MAX_SLOT = 4
 MAX_BUTTONS = 17
 AUTH_TIMEOUT_SECONDS = 5.0
 
 
+def _resolve_log_file() -> str:
+    base = os.environ.get("APPDATA") or tempfile.gettempdir()
+    log_dir = os.path.join(base, "Discordia")
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+        return os.path.join(log_dir, "companion.log")
+    except Exception:
+        return os.path.join(tempfile.gettempdir(), "discordia_companion.log")
+
+
+LOG_FILE_PATH = _resolve_log_file()
+
+_handlers: List[logging.Handler] = [logging.StreamHandler()]
+try:
+    _handlers.append(logging.FileHandler(LOG_FILE_PATH, encoding="utf-8"))
+except Exception:
+    pass
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [DiscordiaHost] %(levelname)s: %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+    handlers=_handlers,
+)
+logger = logging.getLogger("discordia_host")
+
+
+def silent_exception_hook(exc_type, exc_value, exc_traceback):
+    """Garante que exceções não tratadas nunca abram pop-ups de erro no Windows."""
+    if issubclass(exc_type, KeyboardInterrupt):
+        sys.__excepthook__(exc_type, exc_value, exc_traceback)
+        return
+    logger.error("Exceção não tratada capturada:", exc_info=(exc_type, exc_value, exc_traceback))
+
+
+sys.excepthook = silent_exception_hook
+
+
 def parse_session_token() -> Optional[str]:
-    """Lê token de sessão gerado pelo Electron (--session-token ou DISCORDIA_SESSION_TOKEN)."""
+    """Lê token de sessão opcional (--session-token ou DISCORDIA_SESSION_TOKEN)."""
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--session-token", dest="session_token", default=None)
     args, _ = parser.parse_known_args()
@@ -84,14 +127,22 @@ SESSION_TOKEN: Optional[str] = parse_session_token()
 
 def is_origin_allowed(origin: Optional[str]) -> bool:
     if origin is None:
-        return True  # cliente não-navegador (processo local)
+        return True
     cleaned = origin.strip()
-    if cleaned in ALLOWED_ORIGIN_EXACT:
+    if cleaned.lower() in ALLOWED_ORIGIN_EXACT:
         return True
     normalized = cleaned.rstrip("/")
-    if normalized in ALLOWED_ORIGIN_EXACT:
+    if normalized.lower() in ALLOWED_ORIGIN_EXACT:
         return True
     return any(p.match(normalized) for p in ALLOWED_ORIGIN_PATTERNS)
+
+
+def is_trusted_web_origin(origin: Optional[str]) -> bool:
+    """Origens HTTPS/localhost explícitas validadas pelo navegador."""
+    if not origin:
+        return False
+    normalized = origin.strip().rstrip("/")
+    return any(p.match(normalized) for p in TRUSTED_WEB_ORIGIN_PATTERNS)
 
 
 def get_request_origin(websocket: Any) -> Optional[str]:
@@ -105,8 +156,12 @@ def get_request_origin(websocket: Any) -> Optional[str]:
     return headers.get("Origin")
 
 
+def clamp(val: float, low: float, high: float) -> float:
+    return max(low, min(high, val))
+
+
 def parse_slot(value: Any) -> Optional[int]:
-    """Slot válido: inteiro 1..4 (bool e floats não inteiros são rejeitados)."""
+    """Slot válido: inteiro 1..4 (aceita int ou float inteiro; rejeita bool)."""
     if isinstance(value, bool):
         return None
     if isinstance(value, float) and value.is_integer():
@@ -116,82 +171,79 @@ def parse_slot(value: Any) -> Optional[int]:
     return None
 
 
-def _finite_numbers(values: Any, max_len: int) -> Optional[List[float]]:
-    if not isinstance(values, list) or len(values) > max_len:
+def _coerce_clamped_list(values: Any, target_len: int, low: float, high: float, slice_only: bool = False) -> Optional[List[float]]:
+    """
+    Converte uma lista de entradas de gamepad sem descartar pacotes de controles mobile/TV
+    com mais de 17 botões ou eixos levemente fora de [-1, 1].
+    """
+    if not isinstance(values, list):
         return None
+    sliced = values[:target_len]
     out: List[float] = []
-    for v in values:
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
-            return None
-        out.append(float(v))
+    for v in sliced:
+        if isinstance(v, bool):
+            out.append(1.0 if v else 0.0)
+        elif isinstance(v, (int, float)) and math.isfinite(v):
+            out.append(clamp(float(v), low, high))
+        else:
+            out.append(0.0)
+    if not slice_only and len(out) < target_len:
+        out.extend([0.0] * (target_len - len(out)))
     return out
 
 
 def sanitize_gamepad_state(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Mantém apenas slot/buttons/axes/triggers numéricos e dentro dos limites."""
-    slot = parse_slot(data.get("slot"))
-    buttons = _finite_numbers(data.get("buttons", []), MAX_BUTTONS)
-    axes = _finite_numbers(data.get("axes", [0.0, 0.0, 0.0, 0.0]), 4)
-    triggers = _finite_numbers(data.get("triggers", []), 2)
-    if slot is None or buttons is None or axes is None or triggers is None:
+    """Normaliza slot/buttons/axes/triggers aplicando slice e clamp sem descartar controles não-padrão."""
+    raw_slot = data.get("slot", data.get("player", 1))
+    slot = parse_slot(raw_slot)
+    if slot is None:
         return None
+
+    buttons = _coerce_clamped_list(data.get("buttons", []), MAX_BUTTONS, 0.0, 1.0, slice_only=False)
+    axes = _coerce_clamped_list(data.get("axes", [0.0, 0.0, 0.0, 0.0]), 4, -1.0, 1.0, slice_only=False)
+    if buttons is None or axes is None:
+        return None
+
+    raw_triggers = data.get("triggers")
+    if isinstance(raw_triggers, list) and len(raw_triggers) >= 2:
+        triggers = _coerce_clamped_list(raw_triggers, 2, 0.0, 1.0, slice_only=False) or [buttons[6], buttons[7]]
+    else:
+        triggers = [buttons[6], buttons[7]]
+
     return {
         "type": "gamepad:state",
         "slot": slot,
-        "buttons": [clamp(b, 0.0, 1.0) for b in buttons],
-        "axes": [clamp(a, -1.0, 1.0) for a in axes],
-        "triggers": [clamp(t, 0.0, 1.0) for t in triggers],
+        "buttons": buttons,
+        "axes": axes,
+        "triggers": triggers,
     }
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [DiscordiaHost] %(levelname)s: %(message)s",
-    datefmt="%H:%M:%S",
-)
-logger = logging.getLogger("discordia_host")
-
-
-def silent_exception_hook(exc_type, exc_value, exc_traceback):
-    """Garante que exceções não tratadas nunca abram pop-ups de erro no Windows."""
-    if issubclass(exc_type, KeyboardInterrupt):
-        sys.__excepthook__(exc_type, exc_value, exc_traceback)
-        return
-    logger.error("Exceção não tratada capturada (silenciosa):", exc_info=(exc_type, exc_value, exc_traceback))
-
-
-sys.excepthook = silent_exception_hook
 
 # Mapeamento do índice padrão W3C Standard Gamepad -> Constantes XInput / vgamepad.XUSB_BUTTON
 XINPUT_BUTTON_MAP = {
-    0: 0x1000,  # XUSB_GAMEPAD_A
-    1: 0x2000,  # XUSB_GAMEPAD_B
-    2: 0x4000,  # XUSB_GAMEPAD_X
-    3: 0x8000,  # XUSB_GAMEPAD_Y
-    4: 0x0100,  # XUSB_GAMEPAD_LEFT_SHOULDER
-    5: 0x0200,  # XUSB_GAMEPAD_RIGHT_SHOULDER
+    0: 0x1000,   # XUSB_GAMEPAD_A
+    1: 0x2000,   # XUSB_GAMEPAD_B
+    2: 0x4000,   # XUSB_GAMEPAD_X
+    3: 0x8000,   # XUSB_GAMEPAD_Y
+    4: 0x0100,   # XUSB_GAMEPAD_LEFT_SHOULDER
+    5: 0x0200,   # XUSB_GAMEPAD_RIGHT_SHOULDER
     # 6 = LT (gatilho analógico esquerdo)
     # 7 = RT (gatilho analógico direito)
-    8: 0x0020,  # XUSB_GAMEPAD_BACK
-    9: 0x0010,  # XUSB_GAMEPAD_START
-    10: 0x0040, # XUSB_GAMEPAD_LEFT_THUMB
-    11: 0x0080, # XUSB_GAMEPAD_RIGHT_THUMB
-    12: 0x0001, # XUSB_GAMEPAD_DPAD_UP
-    13: 0x0002, # XUSB_GAMEPAD_DPAD_DOWN
-    14: 0x0004, # XUSB_GAMEPAD_DPAD_LEFT
-    15: 0x0008, # XUSB_GAMEPAD_DPAD_RIGHT
-    16: 0x0400, # XUSB_GAMEPAD_GUIDE
+    8: 0x0020,   # XUSB_GAMEPAD_BACK
+    9: 0x0010,   # XUSB_GAMEPAD_START
+    10: 0x0040,  # XUSB_GAMEPAD_LEFT_THUMB
+    11: 0x0080,  # XUSB_GAMEPAD_RIGHT_THUMB
+    12: 0x0001,  # XUSB_GAMEPAD_DPAD_UP
+    13: 0x0002,  # XUSB_GAMEPAD_DPAD_DOWN
+    14: 0x0004,  # XUSB_GAMEPAD_DPAD_LEFT
+    15: 0x0008,  # XUSB_GAMEPAD_DPAD_RIGHT
+    16: 0x0400,  # XUSB_GAMEPAD_GUIDE
 }
-
-
-def clamp(val: float, low: float, high: float) -> float:
-    return max(low, min(high, val))
 
 
 def hide_console_window_if_needed() -> None:
     """Garante que nenhuma janela preta de terminal fique aberta no Windows."""
-    if os.name != "nt":
-        return
-    if "--console" in sys.argv:
+    if os.name != "nt" or "--console" in sys.argv:
         return
     try:
         hwnd = ctypes.windll.kernel32.GetConsoleWindow()
@@ -210,16 +262,19 @@ def ensure_single_instance() -> Optional[int]:
         mutex = kernel32.CreateMutexW(None, False, SINGLE_INSTANCE_MUTEX)
         last_error = kernel32.GetLastError()
         if last_error == 183:  # ERROR_ALREADY_EXISTS
+            logger.info("Outra instância do DiscordiaHost já está em execução. Encerrando duplicata.")
             sys.exit(0)
         return mutex
     except Exception:
         return None
 
 
-# ─── Lazy Loading do ViGEmBus e Auto-Instalação ──────────────────────────────
+# ─── Lazy Loading do ViGEmBus (referência global `vg`) e Auto-Instalação ──────
 
-_vg_module: Any = None
+vg: Any = None
 _driver_ready: bool = False
+_last_driver_error: Optional[str] = None
+VIGEM_ERROR_NONE = 0x20000000
 
 
 def find_vigem_msi() -> Optional[str]:
@@ -264,40 +319,106 @@ def find_vigem_msi() -> Optional[str]:
     return None
 
 
-def get_vgamepad():
-    """Tenta importar vgamepad de forma lazy e segura sem quebrar o servidor WebSocket."""
-    global _vg_module, _driver_ready
-    if _vg_module is not None:
-        return _vg_module
+def _probe_vigem_bus_connection(vg_mod: Any) -> Tuple[bool, Optional[str]]:
+    """
+    Testa a conexão REAL com o driver de kernel ViGEmBus no Windows.
+    `import vgamepad` apenas carrega a DLL cliente; aqui validamos `vigem_connect` no barramento.
+    """
+    # 1) Tenta validar diretamente via funções nativas vigem_alloc + vigem_connect da DLL do vgamepad
     try:
-        import vgamepad as vg
-        _vg_module = vg
-        _driver_ready = True
-        logger.info("Driver ViGEmBus e módulo vgamepad carregados com sucesso!")
-        return _vg_module
+        from vgamepad.win import vigem_client as vc  # type: ignore
+
+        client = vc.vigem_alloc()
+        if not client:
+            return False, "Falha ao alocar cliente ViGEm (vigem_alloc retornou nulo)."
+        try:
+            err = vc.vigem_connect(client)
+            if err != VIGEM_ERROR_NONE:
+                return (
+                    False,
+                    f"Driver ViGEmBus não encontrado ou inativo no Windows (código 0x{int(err) & 0xFFFFFFFF:08X}). Instale o driver ViGEmBus.",
+                )
+            vc.vigem_disconnect(client)
+            return True, None
+        finally:
+            try:
+                vc.vigem_free(client)
+            except Exception:
+                pass
+    except ImportError:
+        pass
     except Exception as e:
-        logger.warning("ViGEmBus não detectado ou indisponível: %s", e)
-        _vg_module = None
+        logger.warning("Probe via vigem_client falhou, tentando fallback VX360Gamepad: %s", e)
+
+    # 2) Fallback: instancia e libera rapidamente um VX360Gamepad real para confirmar o barramento
+    try:
+        test_pad = vg_mod.VX360Gamepad()
+        del test_pad
+        return True, None
+    except Exception as e:
+        return False, f"Falha ao conectar ao barramento ViGEmBus: {e}"
+
+
+def get_vgamepad() -> Any:
+    """Importa `vgamepad` de forma lazy no escopo global (`global vg`) e valida o barramento ViGEmBus."""
+    global vg, _driver_ready, _last_driver_error
+    if vg is not None and _driver_ready:
+        return vg
+
+    try:
+        # Limpa módulos parciais caso uma tentativa anterior tenha falhado antes da instalação do driver
+        if vg is None:
+            for mod_name in list(sys.modules.keys()):
+                if mod_name == "vgamepad" or mod_name.startswith("vgamepad."):
+                    del sys.modules[mod_name]
+
+        import vgamepad as _imported_vg  # Lazy import fora do topo do arquivo!
+
+        ok, err_msg = _probe_vigem_bus_connection(_imported_vg)
+        if not ok:
+            vg = None
+            _driver_ready = False
+            _last_driver_error = err_msg or "Barramento ViGEmBus indisponível."
+            logger.warning("ViGEmBus indisponível: %s", _last_driver_error)
+            return None
+
+        vg = _imported_vg
+        _driver_ready = True
+        _last_driver_error = None
+        logger.info("Módulo vgamepad carregado e barramento ViGEmBus conectado com sucesso!")
+        return vg
+    except Exception as e:
+        vg = None
         _driver_ready = False
+        _last_driver_error = f"ViGEmBus não instalado ou inacessível: {e}"
+        logger.warning("Falha ao inicializar vgamepad/ViGEmBus: %s", e)
         return None
 
 
-def is_driver_ready() -> bool:
-    """Retorna True se o driver ViGEmBus estiver pronto e funcional no sistema."""
-    global _driver_ready
-    if _driver_ready and _vg_module is not None:
+def is_driver_ready(force_probe: bool = False) -> bool:
+    """Retorna True SOMENTE se `vgamepad` importou e conectou de fato ao barramento ViGEmBus."""
+    global vg, _driver_ready
+    if force_probe:
+        vg = None
+        _driver_ready = False
+    if _driver_ready and vg is not None:
         return True
-    mod = get_vgamepad()
-    return mod is not None
+    return get_vgamepad() is not None
 
 
-def install_vigem_driver() -> bool:
-    """Dispara a instalação silenciosa/passiva e com elevação (UAC) do driver ViGEmBus."""
-    global _vg_module, _driver_ready
+def get_last_driver_error() -> Optional[str]:
+    return _last_driver_error
+
+
+def install_vigem_driver() -> Tuple[bool, Optional[str]]:
+    """Dispara a instalação com elevação (UAC) do ViGEmBusSetup_x64.msi embutido."""
+    global vg, _driver_ready, _last_driver_error
     msi_path = find_vigem_msi()
     if not msi_path:
-        logger.error("ViGEmBusSetup_x64.msi não foi encontrado no bundle.")
-        return False
+        msg = "ViGEmBusSetup_x64.msi não foi encontrado nos recursos do DiscordiaHost."
+        logger.error(msg)
+        _last_driver_error = msg
+        return False, msg
 
     logger.info("Executando instalação com UAC do ViGEmBus: %s", msi_path)
     try:
@@ -311,31 +432,25 @@ def install_vigem_driver() -> bool:
     except Exception as e:
         logger.warning("Falha ao aguardar via PowerShell, tentando ShellExecuteW: %s", e)
         try:
-            ctypes.windll.shell32.ShellExecuteW(None, "runas", "msiexec.exe", f'/i "{msi_path}" /passive /norestart', None, 1)
+            rc = ctypes.windll.shell32.ShellExecuteW(
+                None, "runas", "msiexec.exe", f'/i "{msi_path}" /passive /norestart', None, 1
+            )
+            if rc <= 32:
+                msg = f"Instalação cancelada ou recusada pelo UAC (código {rc})."
+                _last_driver_error = msg
+                return False, msg
             time.sleep(6)
         except Exception as e2:
-            logger.error("Erro ao invocar ShellExecuteW: %s", e2)
-            return False
+            msg = f"Erro ao executar instalador do ViGEmBus: {e2}"
+            logger.error(msg)
+            _last_driver_error = msg
+            return False, msg
 
-    time.sleep(3)
-
-    # Limpa cache do módulo se o import falhou antes
-    for mod_name in list(sys.modules.keys()):
-        if "vgamepad" in mod_name:
-            del sys.modules[mod_name]
-    _vg_module = None
+    time.sleep(2.5)
+    vg = None
     _driver_ready = False
-
-    return is_driver_ready()
-
-
-def ensure_vigem_driver(auto_install: bool = False) -> bool:
-    """Garante que o driver esteja pronto, efetuando auto-instalação opcional."""
-    if is_driver_ready():
-        return True
-    if auto_install:
-        return install_vigem_driver()
-    return False
+    ready = is_driver_ready(force_probe=True)
+    return ready, None if ready else (_last_driver_error or "O driver ViGEmBus ainda não respondeu após a instalação.")
 
 
 # ─── Emulação de Controles Xbox 360 Virtuais ────────────────────────────────
@@ -343,39 +458,39 @@ def ensure_vigem_driver(auto_install: bool = False) -> bool:
 class Xbox360Emulator:
     def __init__(self, slot: int = 1) -> None:
         self.slot = slot
-        self.gamepad = None
+        self.gamepad: Any = None
         self._init_gamepad()
 
-    def _init_gamepad(self) -> bool:
+    def _init_gamepad(self) -> None:
+        global vg, _driver_ready, _last_driver_error
         if self.gamepad is not None:
-            return True
-        vg = get_vgamepad()
-        if not vg:
-            return False
+            return
+        mod = get_vgamepad()
+        if mod is None or vg is None:
+            raise RuntimeError(_last_driver_error or "Driver ViGEmBus não está instalado ou ativo.")
         try:
             logger.info("Inicializando controle virtual Xbox 360 (Slot %d) via ViGEmBus...", self.slot)
             self.gamepad = vg.VX360Gamepad()
             self.reset()
+            _driver_ready = True
+            _last_driver_error = None
             logger.info("Controle Xbox 360 Virtual pronto no Windows (Slot %d)!", self.slot)
-            return True
         except Exception as e:
-            logger.error("Falha ao inicializar VX360Gamepad no Slot %d: %s", self.slot, e)
             self.gamepad = None
-            return False
+            _driver_ready = False
+            _last_driver_error = f"Falha ao criar controle Xbox 360 no Slot {self.slot}: {e}"
+            logger.error(_last_driver_error, exc_info=True)
+            raise RuntimeError(_last_driver_error) from e
 
     def reset(self) -> None:
         """Solta todos os botões, gatilhos e analógicos imediatamente."""
-        if self.gamepad:
-            try:
-                self.gamepad.reset()
-                self.gamepad.update()
-            except Exception:
-                pass
+        if self.gamepad is not None:
+            self.gamepad.reset()
+            self.gamepad.update()
 
     def apply_state(self, payload: Dict[str, Any]) -> None:
-        if not self.gamepad:
-            if not self._init_gamepad():
-                return
+        if self.gamepad is None:
+            self._init_gamepad()
 
         buttons: List[float] = payload.get("buttons") or []
         axes: List[float] = payload.get("axes") or [0.0, 0.0, 0.0, 0.0]
@@ -415,7 +530,11 @@ class Xbox360Emulator:
             # 4) Envia pacote de estado para o driver ViGEmBus
             self.gamepad.update()
         except Exception as e:
-            logger.error("Erro ao aplicar estado no gamepad do Slot %d: %s", self.slot, e)
+            err_msg = f"Erro ao aplicar estado no Slot {self.slot}: {e}"
+            logger.error(err_msg, exc_info=True)
+            # Invalida instância caso o barramento tenha sido reiniciado
+            self.gamepad = None
+            raise RuntimeError(err_msg) from e
 
 
 class MultiGamepadManager:
@@ -424,48 +543,49 @@ class MultiGamepadManager:
     def __init__(self) -> None:
         self.controllers: Dict[int, Xbox360Emulator] = {}
 
-    def get_or_create(self, slot: int = 1) -> Optional[Xbox360Emulator]:
-        if slot < 1 or slot > 4:
+    def get_or_create(self, slot: int = 1) -> Xbox360Emulator:
+        if slot < 1 or slot > MAX_SLOT:
             slot = 1
-        if slot not in self.controllers:
-            try:
-                self.controllers[slot] = Xbox360Emulator(slot=slot)
-            except Exception as e:
-                logger.error("Falha ao instanciar controle virtual no Slot %d: %s", slot, e)
-                return None
         ctrl = self.controllers.get(slot)
-        if ctrl and ctrl.gamepad is None:
+        if ctrl is None:
+            ctrl = Xbox360Emulator(slot=slot)
+            self.controllers[slot] = ctrl
+        elif ctrl.gamepad is None:
             ctrl._init_gamepad()
         return ctrl
 
     def disconnect(self, slot: int) -> None:
         ctrl = self.controllers.pop(slot, None)
-        if ctrl:
+        if ctrl is not None:
             try:
                 logger.info("Desconectando controle virtual do Slot %d...", slot)
                 ctrl.reset()
             except Exception as e:
                 logger.error("Erro ao desconectar controle do Slot %d: %s", slot, e)
+            finally:
+                ctrl.gamepad = None
 
     def reset_slot(self, slot: int) -> None:
         ctrl = self.controllers.get(slot)
-        if ctrl:
-            ctrl.reset()
-
-    def reset_all(self) -> None:
-        for ctrl in self.controllers.values():
+        if ctrl is not None:
             try:
                 ctrl.reset()
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("Erro ao resetar Slot %d: %s", slot, e)
+
+    def reset_all(self) -> None:
+        for slot, ctrl in list(self.controllers.items()):
+            try:
+                ctrl.reset()
+            except Exception as e:
+                logger.warning("Erro ao resetar Slot %d: %s", slot, e)
 
     def apply_state(self, payload: Dict[str, Any]) -> None:
         slot = parse_slot(payload.get("slot"))
         if slot is None:
-            return
+            raise ValueError(f"Slot inválido recebido: {payload.get('slot')!r}")
         ctrl = self.get_or_create(slot)
-        if ctrl:
-            ctrl.apply_state(payload)
+        ctrl.apply_state(payload)
 
 
 def create_tray_icon_image() -> "Image.Image":
@@ -473,14 +593,10 @@ def create_tray_icon_image() -> "Image.Image":
     size = 64
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    # Fundo circular estilo Discordia (#5865F2)
     draw.ellipse((4, 4, 60, 60), fill=(88, 101, 242, 255), outline=(35, 165, 90, 255), width=4)
-    # Corpo do controle branco
     draw.rounded_rectangle((14, 22, 50, 44), radius=8, fill=(255, 255, 255, 255))
-    # D-Pad esquerdo
     draw.rectangle((20, 29, 28, 33), fill=(88, 101, 242, 255))
     draw.rectangle((22, 27, 26, 35), fill=(88, 101, 242, 255))
-    # Botões A/B verdes/vermelhos à direita
     draw.ellipse((36, 31, 41, 36), fill=(35, 165, 90, 255))
     draw.ellipse((42, 27, 47, 32), fill=(218, 55, 60, 255))
     return img
@@ -492,43 +608,79 @@ class CompanionServer:
         self.loop: Optional[asyncio.AbstractEventLoop] = None
         self.stop_event: Optional[asyncio.Event] = None
         self.tray_icon: Any = None
+        self._last_error_sent_at: float = 0.0
+        self._last_error_text: str = ""
+
+    async def _send_error(self, websocket: Any, message: str, force: bool = False) -> None:
+        """Envia `companion:error` ao frontend sem inundar o socket a 120 Hz se o mesmo erro persistir."""
+        now = time.monotonic()
+        if not force and message == self._last_error_text and (now - self._last_error_sent_at) < 1.5:
+            return
+        self._last_error_text = message
+        self._last_error_sent_at = now
+        try:
+            await websocket.send(
+                json.dumps({
+                    "type": "companion:error",
+                    "message": message,
+                    "driverReady": _driver_ready,
+                })
+            )
+        except Exception:
+            pass
+
+    async def _send_status(self, websocket: Any, installed: Optional[bool] = None) -> None:
+        ready = is_driver_ready()
+        payload: Dict[str, Any] = {
+            "type": "companion:status",
+            "driverReady": ready,
+        }
+        if installed is not None:
+            payload["installed"] = installed
+        err = get_last_driver_error()
+        if not ready and err:
+            payload["error"] = err
+        try:
+            await websocket.send(json.dumps(payload))
+        except Exception:
+            pass
 
     async def handle_client(self, websocket: Any) -> None:
         peer = getattr(websocket, "remote_address", ("127.0.0.1", 0))
         origin = get_request_origin(websocket)
 
-        # 1) Defesa em profundidade: aceita apenas clientes da própria máquina
+        # 1) Bind + verificação estrita de loopback
         peer_host = peer[0] if isinstance(peer, (tuple, list)) and peer else ""
         if peer_host not in ("127.0.0.1", "::1", "localhost"):
             logger.warning("Conexão recusada de endereço não-loopback: %s", peer)
             await websocket.close(code=1008, reason="loopback only")
             return
 
-        # 2) Anti-CSWSH: recusa abas/sites que não sejam o Discordia, ANTES de enviar qualquer dado
+        # 2) Validação de Origin (permite None/null, file://, app://, http://localhost, http://127.0.0.1 e https://*.vercel.app)
         if not is_origin_allowed(origin):
             logger.warning("Conexão recusada: Origin não autorizado (%s).", origin)
             await websocket.close(code=1008, reason="origin not allowed")
             return
 
-        # 3) Handshake de token de sessão (quando iniciado pelo Electron com --session-token)
-        if SESSION_TOKEN is not None:
+        # 3) Token de sessão opcional: exigido apenas se configurado E a conexão não vier de Origin web confiável
+        if SESSION_TOKEN is not None and not is_trusted_web_origin(origin):
             try:
                 first_raw = await asyncio.wait_for(websocket.recv(), timeout=AUTH_TIMEOUT_SECONDS)
                 first_msg = json.loads(first_raw) if isinstance(first_raw, (str, bytes)) else None
-            except Exception:
-                logger.warning("Conexão recusada: falha/timeout no handshake de autenticação (%s).", peer)
+            except Exception as e:
+                logger.warning("Handshake de autenticação falhou (%s, origin=%s): %s", peer, origin, e)
                 await websocket.close(code=1008, reason="auth required")
                 return
 
             presented = first_msg.get("token") if isinstance(first_msg, dict) and first_msg.get("type") == "auth" else None
             if not isinstance(presented, str) or not hmac.compare_digest(presented, SESSION_TOKEN):
-                logger.warning("Conexão recusada: token de sessão inválido (%s).", peer)
+                logger.warning("Token de sessão inválido recebido (%s, origin=%s).", peer, origin)
                 await websocket.close(code=1008, reason="invalid session token")
                 return
 
-        logger.info("Discordia conectado (%s, origin=%s).", peer, origin or "-")
+        logger.info("Cliente Discordia conectado (%s, origin=%s).", peer, origin or "ausente")
 
-        # Desativa algoritmo de Nagle (TCP_NODELAY = 1) para envio instantâneo sem agregação de pacotes
+        # Desativa algoritmo de Nagle (TCP_NODELAY = 1) para latência sub-milissegundo
         try:
             transport = getattr(websocket, "transport", None)
             sock = transport.get_extra_info("socket") if transport else getattr(websocket, "socket", None)
@@ -537,22 +689,15 @@ class CompanionServer:
         except Exception as e:
             logger.debug("Não foi possível configurar TCP_NODELAY: %s", e)
 
-        # Envia status do driver para o cliente Web/Desktop imediatamente na conexão
-        try:
-            await websocket.send(
-                json.dumps({
-                    "type": "companion:status",
-                    "driverReady": is_driver_ready(),
-                })
-            )
-        except Exception:
-            pass
+        # Envia status REAL do barramento ViGEmBus ao conectar
+        await self._send_status(websocket)
 
         try:
             async for raw_message in websocket:
                 try:
                     data = json.loads(raw_message)
-                except (json.JSONDecodeError, TypeError):
+                except (json.JSONDecodeError, TypeError) as e:
+                    await self._send_error(websocket, f"JSON inválido recebido: {e}")
                     continue
                 if not isinstance(data, dict):
                     continue
@@ -560,18 +705,56 @@ class CompanionServer:
                 msg_type = data.get("type")
                 if msg_type == "auth":
                     continue
+
                 if msg_type == "gamepad:state":
                     clean = sanitize_gamepad_state(data)
-                    if clean is not None:
+                    if clean is None:
+                        await self._send_error(
+                            websocket,
+                            f"Pacote gamepad:state rejeitado na sanitização (slot={data.get('slot')!r}).",
+                        )
+                        continue
+                    try:
                         self.manager.apply_state(clean)
+                        if data.get("ack") is True:
+                            await websocket.send(
+                                json.dumps({
+                                    "type": "gamepad:ack",
+                                    "action": "gamepad:state",
+                                    "slot": clean["slot"],
+                                    "driverReady": True,
+                                })
+                            )
+                    except Exception as e:
+                        logger.error("Falha em gamepad:state: %s", e)
+                        await self._send_error(websocket, str(e), force=bool(data.get("ack")))
+
                 elif msg_type == "gamepad:connect":
-                    slot = parse_slot(data.get("slot"))
-                    if slot is not None:
+                    slot = parse_slot(data.get("slot", 1))
+                    if slot is None:
+                        await self._send_error(websocket, f"Slot inválido em gamepad:connect: {data.get('slot')!r}", force=True)
+                        continue
+                    try:
                         self.manager.get_or_create(slot)
+                        await self._send_status(websocket)
+                        if data.get("ack") is True:
+                            await websocket.send(
+                                json.dumps({
+                                    "type": "gamepad:ack",
+                                    "action": "gamepad:connect",
+                                    "slot": slot,
+                                    "driverReady": True,
+                                })
+                            )
+                    except Exception as e:
+                        logger.error("Falha em gamepad:connect (Slot %d): %s", slot, e)
+                        await self._send_error(websocket, str(e), force=True)
+
                 elif msg_type == "gamepad:disconnect":
                     slot = parse_slot(data.get("slot"))
                     if slot is not None:
                         self.manager.disconnect(slot)
+
                 elif msg_type == "gamepad:release":
                     if data.get("slot") is None:
                         self.manager.reset_all()
@@ -579,26 +762,32 @@ class CompanionServer:
                         slot = parse_slot(data.get("slot"))
                         if slot is not None:
                             self.manager.reset_slot(slot)
+
                 elif msg_type == "driver:install":
                     logger.info("Solicitação de instalação do driver ViGEmBus recebida via WebSocket.")
-                    success = install_vigem_driver()
-                    await websocket.send(
-                        json.dumps({
-                            "type": "companion:status",
-                            "driverReady": success,
-                            "installed": True,
-                        })
-                    )
+                    loop = asyncio.get_running_loop()
+                    success, err_msg = await loop.run_in_executor(None, install_vigem_driver)
+                    await self._send_status(websocket, installed=True)
+                    if not success and err_msg:
+                        await self._send_error(websocket, err_msg, force=True)
+
                 elif msg_type == "gamepad:ping":
-                    await websocket.send(
-                        json.dumps({
-                            "type": "gamepad:pong",
-                            "status": "ready",
-                            "driverReady": is_driver_ready(),
-                        })
-                    )
+                    ready = is_driver_ready()
+                    pong_payload: Dict[str, Any] = {
+                        "type": "gamepad:pong",
+                        "status": "ready" if ready else "driver_missing",
+                        "driverReady": ready,
+                    }
+                    err = get_last_driver_error()
+                    if not ready and err:
+                        pong_payload["error"] = err
+                    await websocket.send(json.dumps(pong_payload))
+
         except websockets.exceptions.ConnectionClosed:
             pass
+        except Exception as e:
+            logger.error("Erro inesperado na sessão WebSocket (%s): %s", peer, e, exc_info=True)
+            await self._send_error(websocket, f"Erro interno no Companion: {e}", force=True)
         finally:
             self.manager.reset_all()
             logger.info("Conexão encerrada (%s). Controles virtuais resetados.", peer)
@@ -606,13 +795,18 @@ class CompanionServer:
     async def run_async_server(self) -> None:
         self.loop = asyncio.get_running_loop()
         self.stop_event = asyncio.Event()
-        logger.info("Status do driver ViGEmBus na inicialização: %s", "Pronto" if is_driver_ready() else "Não instalado (aguardando instalação)")
+        ready = is_driver_ready()
+        logger.info(
+            "Status real do barramento ViGEmBus na inicialização: %s (log=%s)",
+            "Pronto" if ready else f"Indisponível ({get_last_driver_error()})",
+            LOG_FILE_PATH,
+        )
         async with websockets.serve(
             self.handle_client,
             HOST,
             PORT,
             compression=None,
-            max_size=16384,
+            max_size=32768,
             ping_interval=15,
             ping_timeout=15,
         ):
@@ -635,7 +829,6 @@ class CompanionServer:
             asyncio.run(self.run_async_server())
             return
 
-        # Inicia o servidor WebSocket em uma thread daemon e mantém o System Tray na thread principal
         server_thread = threading.Thread(
             target=lambda: asyncio.run(self.run_async_server()),
             daemon=True,
@@ -672,5 +865,5 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         pass
     except Exception as e:
-        logger.error("Erro fatal no DiscordiaHost (ignorado para evitar pop-up): %s", e, exc_info=True)
+        logger.error("Erro fatal no DiscordiaHost: %s", e, exc_info=True)
         sys.exit(0)

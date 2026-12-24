@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
-import { Check, Keyboard, Mic, RotateCcw, Settings, Video, VolumeX } from 'lucide-react'
+import { Check, Download, Keyboard, Mic, RefreshCw, RotateCcw, Settings, Video, VolumeX } from 'lucide-react'
 import { Modal } from './Modal'
+import { useAppUpdater } from '../hooks/useAppUpdater'
 import {
   DEFAULT_KEYBINDS,
   eventToAccelerator,
@@ -35,6 +36,7 @@ export function KeybindSettingsModal({
   const [listeningAction, setListeningAction] = useState<'toggleMute' | 'toggleDeafen' | null>(null)
   const [prevOpen, setPrevOpen] = useState(open)
   const isElectron = typeof window !== 'undefined' && Boolean(window.electron?.isElectron)
+  const updater = useAppUpdater()
 
   const [audioDevices, setAudioDevices] = useState<MediaDeviceInfoItem[]>([])
   const [videoDevices, setVideoDevices] = useState<MediaDeviceInfoItem[]>([])
@@ -285,6 +287,71 @@ export function KeybindSettingsModal({
         <p className="text-[11px] text-dc-muted">
           Clique no campo e pressione a combinação desejada (ex: <kbd className="rounded bg-white/10 px-1 py-0.5 text-white">Ctrl + Shift + M</kbd> ou <kbd className="rounded bg-white/10 px-1 py-0.5 text-white">F8</kbd>). Pressione <kbd className="rounded bg-white/10 px-1 py-0.5 text-white">Esc</kbd> para cancelar.
         </p>
+
+        {/* Versão do Aplicativo e Atualizações */}
+        <div className="flex flex-col gap-2 rounded-xl border border-white/10 bg-dc-darkest p-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="font-bold text-white">
+                Discordia <span className="font-mono font-normal text-dc-muted">v{updater.appVersion}</span>
+              </p>
+              <p className="text-[11px] text-dc-muted">
+                {!isElectron
+                  ? 'Versão Web'
+                  : updater.state.status === 'checking'
+                    ? 'Verificando atualizações no GitHub...'
+                    : updater.state.status === 'available' || updater.state.status === 'downloading'
+                      ? `Baixando v${updater.state.version ?? ''} (${updater.state.percent ?? 0}%)...`
+                      : updater.state.status === 'downloaded'
+                        ? `Versão v${updater.state.version ?? ''} pronta para instalar!`
+                        : updater.state.status === 'up-to-date'
+                          ? 'Aplicativo atualizado na versão mais recente.'
+                          : updater.state.status === 'error'
+                            ? updater.state.message || 'Falha ao verificar atualizações.'
+                            : 'Atualizações automáticas ativadas.'}
+              </p>
+            </div>
+
+            {isElectron && (
+              <div className="flex items-center gap-2">
+                {updater.state.status === 'downloaded' ? (
+                  <button
+                    type="button"
+                    onClick={updater.installUpdate}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-dc-green px-3 py-1.5 text-xs font-extrabold text-white transition hover:brightness-110"
+                  >
+                    <RefreshCw size={13} />
+                    <span>Atualizar e Reiniciar</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={updater.state.status === 'checking' || updater.state.status === 'downloading'}
+                    onClick={() => void updater.checkForUpdates()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-dc-darker px-3 py-1.5 text-xs font-semibold text-white transition hover:border-dc-brand hover:bg-dc-brand/20 disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      size={13}
+                      className={updater.state.status === 'checking' ? 'animate-spin' : ''}
+                    />
+                    <span>Verificar Atualizações</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {isElectron && updater.state.status === 'error' && updater.state.manualDownloadUrl && (
+            <button
+              type="button"
+              onClick={() => void updater.openManualDownload(updater.state.manualDownloadUrl)}
+              className="inline-flex w-fit items-center gap-1.5 rounded-lg bg-dc-brand px-3 py-1.5 text-[11px] font-bold text-white transition hover:bg-dc-brand-hover"
+            >
+              <Download size={12} />
+              <span>Baixar Instalador v{updater.state.version ?? 'mais recente'} (.exe)</span>
+            </button>
+          )}
+        </div>
       </div>
     </Modal>
   )

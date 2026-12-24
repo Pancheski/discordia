@@ -2,7 +2,7 @@
   "name": "discordia",
   "productName": "Discordia",
   "private": true,
-  "version": "1.0.18",
+  "version": "1.0.19",
   "description": "Discordia Desktop App - Voz, Tela, Atividades e Remote Play",
   "author": "Discordia",
   "type": "module",
@@ -43,7 +43,8 @@
       "target": [
         "nsis"
       ],
-      "icon": "public/icon.ico"
+      "icon": "public/icon.ico",
+      "verifyUpdateCodeSignature": false
     },
     "nsis": {
       "oneClick": true,
@@ -52,11 +53,13 @@
       "createStartMenuShortcut": true,
       "artifactName": "Discordia-Setup.${ext}"
     },
-    "publish": {
-      "provider": "github",
-      "owner": "Pancheski",
-      "repo": "discordia"
-    }
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "Pancheski",
+        "repo": "discordia"
+      }
+    ]
   },
   "dependencies": {
     "electron-updater": "^6.8.11",

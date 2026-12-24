@@ -104,6 +104,7 @@ export function RoomView({ snapshot, controller }: RoomViewProps) {
     sendGamepadState,
     connectCompanionBridge,
     installVigemDriver,
+    testCompanionController,
   } = controller
 
   const [isSidebarOpen, setIsSidebarOpen] = useState(true)
@@ -682,6 +683,9 @@ export function RoomView({ snapshot, controller }: RoomViewProps) {
           companionConnected={remotePlay.companionConnected}
           driverReady={remotePlay.driverReady}
           installingDriver={remotePlay.installingDriver}
+          companionError={remotePlay.companionError}
+          packetsReceived={remotePlay.packetsReceived}
+          lastPacketAt={remotePlay.lastPacketAt}
           modalOpen={remotePlayModalOpen}
           onCloseModal={() => setRemotePlayModalOpen(false)}
           onGrantGuest={grantRemotePlay}
@@ -689,6 +693,7 @@ export function RoomView({ snapshot, controller }: RoomViewProps) {
           onSendGamepadState={sendGamepadState}
           onRetryCompanion={connectCompanionBridge}
           onInstallDriver={installVigemDriver}
+          onTestController={testCompanionController}
         />
 
         {local.deafened && (

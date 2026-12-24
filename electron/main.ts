@@ -1,25 +1,53 @@
 import { app, BrowserWindow, desktopCapturer, globalShortcut, ipcMain, shell, session } from 'electron'
 import type { IpcMainEvent, IpcMainInvokeEvent } from 'electron'
 import { autoUpdater } from 'electron-updater'
-import { spawn, type ChildProcess } from 'node:child_process'
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
 
+const GITHUB_OWNER = 'Pancheski'
+const GITHUB_REPO = 'discordia'
+const GITHUB_RELEASES_API = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`
+const FALLBACK_INSTALLER_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest/download/Discordia-Setup.exe`
+
 const DESKTOP_SOURCE_ID_RE = /^(screen|window):[A-Za-z0-9:_-]{1,128}$/
 const ACCELERATOR_RE = /^[A-Za-z0-9+\-_]{1,64}$/
 const MAX_GAMEPAD_BUTTONS = 17
+
+export type AppUpdateStatus =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'downloading'
+  | 'downloaded'
+  | 'up-to-date'
+  | 'error'
+
+export interface AppUpdateState {
+  status: AppUpdateStatus
+  currentVersion: string
+  version?: string
+  percent?: number
+  message?: string
+  manualDownloadUrl?: string
+}
 
 function parseValidSlot(value: unknown): number | null {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 4 ? value : null
 }
 
-function clampFinite(value: unknown, min: number, max: number): number | null {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return null
+function clampNumber(value: unknown, min: number, max: number, fallback = 0): number {
+  if (typeof value === 'boolean') return value ? 1 : 0
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
   return Math.min(max, Math.max(min, value))
 }
 
+/**
+ * Sanitiza pacotes IPC de gamepad sem descartar controles mobile/TV com >17 botões
+ * ou eixos fora de [-1, 1] (aplica slice e clamp).
+ */
 function sanitizeIpcGamepadState(raw: unknown): GamepadPacket | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const obj = raw as Record<string, unknown>
@@ -27,41 +55,34 @@ function sanitizeIpcGamepadState(raw: unknown): GamepadPacket | null {
 
   const slot = parseValidSlot(obj.slot ?? obj.player ?? 1)
   if (slot === null) return null
+  if (!Array.isArray(obj.buttons) || !Array.isArray(obj.axes)) return null
 
-  if (!Array.isArray(obj.buttons) || obj.buttons.length > MAX_GAMEPAD_BUTTONS) return null
-  if (!Array.isArray(obj.axes) || obj.axes.length !== 4) return null
-
+  const slicedButtons = obj.buttons.slice(0, MAX_GAMEPAD_BUTTONS)
   const buttons: number[] = []
-  for (const b of obj.buttons) {
-    const clean = clampFinite(b, 0, 1)
-    if (clean === null) return null
-    buttons.push(clean)
+  for (let i = 0; i < MAX_GAMEPAD_BUTTONS; i++) {
+    buttons.push(clampNumber(i < slicedButtons.length ? slicedButtons[i] : 0, 0, 1, 0))
   }
 
-  const axes: number[] = []
-  for (const a of obj.axes) {
-    const clean = clampFinite(a, -1, 1)
-    if (clean === null) return null
-    axes.push(clean)
-  }
+  const axes: [number, number, number, number] = [
+    clampNumber(obj.axes[0], -1, 1, 0),
+    clampNumber(obj.axes[1], -1, 1, 0),
+    clampNumber(obj.axes[2], -1, 1, 0),
+    clampNumber(obj.axes[3], -1, 1, 0),
+  ]
 
-  const packet: GamepadPacket = {
+  const triggers: [number, number] =
+    Array.isArray(obj.triggers) && obj.triggers.length >= 2
+      ? [clampNumber(obj.triggers[0], 0, 1, buttons[6]), clampNumber(obj.triggers[1], 0, 1, buttons[7])]
+      : [buttons[6] ?? 0, buttons[7] ?? 0]
+
+  return {
     type: 'gamepad:state',
     slot,
     player: slot,
     buttons,
-    axes: [axes[0], axes[1], axes[2], axes[3]],
+    axes,
+    triggers,
   }
-
-  if (obj.triggers !== undefined) {
-    if (!Array.isArray(obj.triggers) || obj.triggers.length !== 2) return null
-    const lt = clampFinite(obj.triggers[0], 0, 1)
-    const rt = clampFinite(obj.triggers[1], 0, 1)
-    if (lt === null || rt === null) return null
-    packet.triggers = [lt, rt]
-  }
-
-  return packet
 }
 
 function parseValidAccelerator(value: unknown): string | null {
@@ -89,8 +110,42 @@ function isAllowedAppUrl(rawUrl: string): boolean {
   return false
 }
 
+function isAllowedExternalDownloadUrl(rawUrl: unknown): rawUrl is string {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false
+  try {
+    const parsed = new URL(rawUrl.trim())
+    if (parsed.protocol !== 'https:') return false
+    const allowedHosts = new Set(['github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com'])
+    if (!allowedHosts.has(parsed.hostname)) return false
+    if (parsed.hostname === 'github.com' && !parsed.pathname.toLowerCase().startsWith(`/${GITHUB_OWNER.toLowerCase()}/${GITHUB_REPO.toLowerCase()}/`)) {
+      return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
 function isFromMainWindow(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
   return Boolean(mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents)
+}
+
+/**
+ * Encerra processos órfãos/fantasmas de `DiscordiaHost.exe` no Windows para evitar:
+ * 1) Conflito de porta `127.0.0.1:8765` / token antigo de sessão anterior;
+ * 2) Bloqueio de arquivo (`EBUSY` / lock no NSIS) durante o `quitAndInstall` do Auto-Update.
+ */
+function killGhostDiscordiaHostProcesses(): void {
+  if (process.platform !== 'win32') return
+  try {
+    execFileSync('taskkill', ['/IM', 'DiscordiaHost.exe', '/T', '/F'], {
+      windowsHide: true,
+      stdio: 'ignore',
+      timeout: 3500,
+    })
+  } catch {
+    /* Nenhuma instância anterior ativa — ignorar silenciosamente */
+  }
 }
 
 interface GamepadPacket {
@@ -120,20 +175,35 @@ interface NativeVigemController {
 }
 
 /**
- * Motor de Controle Virtual XInput integrado ao processo principal do Electron.
+ * Gerenciador do processo Companion (`DiscordiaHost.exe` / `discordia_companion.py`)
+ * e ponte local `ws://127.0.0.1:8765`.
  */
 class IntegratedGamepadHost {
   private vigemController: NativeVigemController | null = null
   private workerProcess: ChildProcess | null = null
   private wsSocket: WebSocket | null = null
   private wsConnecting = false
+  private pendingPackets: GamepadPacket[] = []
+  private stopped = false
   private readonly sessionToken = crypto.randomBytes(32).toString('hex')
 
+  getSessionToken(): string {
+    return this.sessionToken
+  }
+
   start(): void {
+    this.stopped = false
+    killGhostDiscordiaHostProcesses()
     this.tryInitNativeVigem()
-    if (!this.vigemController) {
+    this.spawnEmbeddedWorker()
+  }
+
+  ensureRunning(): boolean {
+    if (this.stopped) return false
+    if (!this.workerProcess) {
       this.spawnEmbeddedWorker()
     }
+    return Boolean(this.workerProcess || this.vigemController)
   }
 
   private tryInitNativeVigem(): void {
@@ -153,10 +223,11 @@ class IntegratedGamepadHost {
   }
 
   private spawnEmbeddedWorker(): void {
-    if (process.platform !== 'win32' || this.workerProcess) return
+    if (process.platform !== 'win32' || this.workerProcess || this.stopped) return
 
     const candidates = [
       path.join(process.resourcesPath, 'DiscordiaHost.exe'),
+      path.join(app.getAppPath(), 'release', 'DiscordiaHost.exe'),
       path.join(app.getAppPath(), 'public', 'DiscordiaHost.exe'),
       path.join(app.getAppPath(), 'DiscordiaHost.exe'),
     ]
@@ -164,14 +235,17 @@ class IntegratedGamepadHost {
     for (const exePath of candidates) {
       if (fs.existsSync(exePath)) {
         try {
-          this.workerProcess = spawn(exePath, ['--session-token', this.sessionToken], {
+          const child = spawn(exePath, ['--session-token', this.sessionToken], {
             windowsHide: true,
             stdio: 'ignore',
             detached: false,
             env: { ...process.env, DISCORDIA_SESSION_TOKEN: this.sessionToken },
           })
-          this.workerProcess.on('exit', () => {
-            this.workerProcess = null
+          this.workerProcess = child
+          child.on('exit', () => {
+            if (this.workerProcess === child) {
+              this.workerProcess = null
+            }
           })
           return
         } catch {
@@ -187,14 +261,17 @@ class IntegratedGamepadHost {
     for (const scriptPath of scriptCandidates) {
       if (fs.existsSync(scriptPath)) {
         try {
-          this.workerProcess = spawn('python', [scriptPath, '--session-token', this.sessionToken], {
+          const child = spawn('python', [scriptPath, '--session-token', this.sessionToken], {
             windowsHide: true,
             stdio: 'ignore',
             detached: false,
             env: { ...process.env, DISCORDIA_SESSION_TOKEN: this.sessionToken },
           })
-          this.workerProcess.on('exit', () => {
-            this.workerProcess = null
+          this.workerProcess = child
+          child.on('exit', () => {
+            if (this.workerProcess === child) {
+              this.workerProcess = null
+            }
           })
           return
         } catch {
@@ -207,9 +284,10 @@ class IntegratedGamepadHost {
   private applyToNativeVigem(packet: GamepadPacket): boolean {
     const ctrl = this.vigemController
     if (!ctrl) return false
+    if (packet.type === 'driver:install') return false
 
     try {
-      if (packet.type === 'gamepad:release') {
+      if (packet.type === 'gamepad:release' || packet.type === 'gamepad:disconnect') {
         ctrl.axis.leftX.setValue(0)
         ctrl.axis.leftY.setValue(0)
         ctrl.axis.rightX.setValue(0)
@@ -220,6 +298,10 @@ class IntegratedGamepadHost {
           btn.setValue(false)
         }
         ctrl.update?.()
+        return true
+      }
+
+      if (packet.type === 'gamepad:connect') {
         return true
       }
 
@@ -262,6 +344,7 @@ class IntegratedGamepadHost {
   }
 
   private forwardToLocalLoopback(packet: GamepadPacket): void {
+    if (this.stopped) return
     if (this.wsSocket && this.wsSocket.readyState === WebSocket.OPEN) {
       try {
         this.wsSocket.send(JSON.stringify(packet))
@@ -271,11 +354,16 @@ class IntegratedGamepadHost {
       return
     }
 
+    if (this.pendingPackets.length < 24) {
+      this.pendingPackets.push(packet)
+    }
+
     if (this.wsConnecting) return
     this.wsConnecting = true
+    this.ensureRunning()
 
     const probe = new net.Socket()
-    probe.setTimeout(350)
+    probe.setTimeout(400)
     probe.once('connect', () => {
       probe.destroy()
       try {
@@ -284,9 +372,11 @@ class IntegratedGamepadHost {
         ws.onopen = () => {
           this.wsConnecting = false
           try {
-            // Autentica o processo local do Electron via token efêmero antes de qualquer comando
             ws.send(JSON.stringify({ type: 'auth', token: this.sessionToken }))
-            ws.send(JSON.stringify(packet))
+            while (this.pendingPackets.length > 0) {
+              const queued = this.pendingPackets.shift()
+              if (queued) ws.send(JSON.stringify(queued))
+            }
           } catch {
             /* ignore */
           }
@@ -319,13 +409,25 @@ class IntegratedGamepadHost {
     this.forwardToLocalLoopback(packet)
   }
 
-  stop(): void {
-    this.handlePacket({ type: 'gamepad:release' })
+  stop(forceKill = true): void {
+    this.stopped = true
+    this.pendingPackets = []
+
+    if (this.wsSocket && this.wsSocket.readyState === WebSocket.OPEN) {
+      try {
+        this.wsSocket.send(JSON.stringify({ type: 'gamepad:release' }))
+      } catch {
+        /* ignore */
+      }
+    }
+
     try {
       this.vigemController?.disconnect?.()
     } catch {
       /* ignore */
     }
+    this.vigemController = null
+
     if (this.wsSocket) {
       try {
         this.wsSocket.close()
@@ -334,13 +436,24 @@ class IntegratedGamepadHost {
       }
       this.wsSocket = null
     }
+    this.wsConnecting = false
+
     if (this.workerProcess) {
-      try {
-        this.workerProcess.kill()
-      } catch {
-        /* ignore */
-      }
+      const child = this.workerProcess
       this.workerProcess = null
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        try {
+          child.kill()
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+
+    if (forceKill) {
+      killGhostDiscordiaHostProcesses()
     }
   }
 }
@@ -348,6 +461,299 @@ class IntegratedGamepadHost {
 const gamepadHost = new IntegratedGamepadHost()
 let mainWindow: BrowserWindow | null = null
 let selectedDesktopSourceId: string | null = null
+let isQuittingForUpdate = false
+
+// ─── Sistema de Log Persistente e Estado do Auto-Updater ─────────────────────
+
+function getUpdaterLogPath(): string {
+  try {
+    return path.join(app.getPath('userData'), 'updater.log')
+  } catch {
+    return path.join(process.cwd(), 'updater.log')
+  }
+}
+
+function writeUpdaterLog(level: 'INFO' | 'WARN' | 'ERROR' | 'DEBUG', message: string, detail?: unknown): void {
+  const ts = new Date().toISOString()
+  let extra = ''
+  if (detail !== undefined) {
+    if (detail instanceof Error) {
+      extra = ` | ${detail.name}: ${detail.message}${detail.stack ? `\n${detail.stack}` : ''}`
+    } else if (typeof detail === 'string') {
+      extra = ` | ${detail}`
+    } else {
+      try {
+        extra = ` | ${JSON.stringify(detail)}`
+      } catch {
+        extra = ` | ${String(detail)}`
+      }
+    }
+  }
+  const line = `[${ts}] [${level}] [v${app.getVersion()}] ${message}${extra}\n`
+  try {
+    const logPath = getUpdaterLogPath()
+    fs.mkdirSync(path.dirname(logPath), { recursive: true })
+    fs.appendFileSync(logPath, line, 'utf8')
+  } catch {
+    /* ignore falha de escrita em disco */
+  }
+  if (level === 'ERROR') {
+    console.error('[autoUpdater]', message, detail ?? '')
+  } else if (level === 'WARN') {
+    console.warn('[autoUpdater]', message, detail ?? '')
+  }
+}
+
+function parseSemverTuple(rawVersion: string): [number, number, number] | null {
+  const cleaned = rawVersion.trim().replace(/^v/i, '').split('-')[0]
+  const parts = cleaned.split('.')
+  if (parts.length < 2) return null
+  const major = Number(parts[0] ?? 0)
+  const minor = Number(parts[1] ?? 0)
+  const patch = Number(parts[2] ?? 0)
+  if (!Number.isFinite(major) || !Number.isFinite(minor) || !Number.isFinite(patch)) return null
+  return [major, minor, patch]
+}
+
+function compareSemver(a: string, b: string): number {
+  const ta = parseSemverTuple(a)
+  const tb = parseSemverTuple(b)
+  if (!ta || !tb) return 0
+  for (let i = 0; i < 3; i++) {
+    if (ta[i] > tb[i]) return 1
+    if (ta[i] < tb[i]) return -1
+  }
+  return 0
+}
+
+let currentUpdateState: AppUpdateState = {
+  status: 'idle',
+  currentVersion: app.getVersion(),
+}
+
+function emitUpdateState(patch: Partial<AppUpdateState> & { status: AppUpdateStatus }): AppUpdateState {
+  currentUpdateState = {
+    currentVersion: app.getVersion(),
+    ...patch,
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('update:state', currentUpdateState)
+    if (currentUpdateState.status === 'available' || currentUpdateState.status === 'downloading') {
+      mainWindow.webContents.send('update-available', { version: currentUpdateState.version })
+    } else if (currentUpdateState.status === 'downloaded') {
+      mainWindow.webContents.send('update-downloaded', { version: currentUpdateState.version })
+    }
+  }
+  return currentUpdateState
+}
+
+async function checkGitHubReleasesFallback(originalErrorMsg: string): Promise<AppUpdateState> {
+  writeUpdaterLog('INFO', `Consultando fallback GitHub Releases API: ${GITHUB_RELEASES_API}`)
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 8000)
+
+  try {
+    const response = await fetch(GITHUB_RELEASES_API, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': `Discordia-Desktop/${app.getVersion()}`,
+      },
+      signal: controller.signal,
+    })
+
+    if (!response.ok) {
+      writeUpdaterLog('WARN', `GitHub Releases API retornou HTTP ${response.status}`)
+      return emitUpdateState({
+        status: 'error',
+        message: originalErrorMsg || `Falha ao verificar atualizações (HTTP ${response.status}).`,
+      })
+    }
+
+    const release = (await response.json()) as {
+      tag_name?: string
+      draft?: boolean
+      prerelease?: boolean
+      assets?: Array<{ name?: string; browser_download_url?: string }>
+    }
+
+    const latestTag = typeof release.tag_name === 'string' ? release.tag_name.trim() : ''
+    const latestVersion = latestTag.replace(/^v/i, '')
+    const currentVersion = app.getVersion()
+
+    writeUpdaterLog('INFO', `GitHub Releases API respondeu tag=${latestTag} (atual=${currentVersion})`)
+
+    if (latestVersion && !release.draft && !release.prerelease && compareSemver(latestVersion, currentVersion) > 0) {
+      const assets = Array.isArray(release.assets) ? release.assets : []
+      const preferredExe =
+        assets.find((a) => typeof a.name === 'string' && a.name.toLowerCase() === 'discordia-setup.exe') ??
+        assets.find((a) => typeof a.name === 'string' && a.name.toLowerCase().endsWith('.exe'))
+      const downloadUrl =
+        preferredExe?.browser_download_url && isAllowedExternalDownloadUrl(preferredExe.browser_download_url)
+          ? preferredExe.browser_download_url
+          : FALLBACK_INSTALLER_URL
+
+      writeUpdaterLog('INFO', `Nova versão v${latestVersion} detectada via fallback! URL manual: ${downloadUrl}`)
+      return emitUpdateState({
+        status: 'error',
+        version: latestVersion,
+        message: `Nova versão v${latestVersion} disponível (o instalador automático falhou: ${originalErrorMsg}).`,
+        manualDownloadUrl: downloadUrl,
+      })
+    }
+
+    // Se já está na versão mais recente ou acima da última release publicada, não assusta o usuário
+    writeUpdaterLog('INFO', `Versão local v${currentVersion} já está atualizada em relação à release ${latestTag || 'nenhuma'}.`)
+    return emitUpdateState({
+      status: 'up-to-date',
+      version: currentVersion,
+      message: `Você já está na versão mais recente (v${currentVersion}).`,
+    })
+  } catch (fallbackErr) {
+    writeUpdaterLog('ERROR', 'Falha ao consultar fallback GitHub Releases API', fallbackErr)
+    return emitUpdateState({
+      status: 'error',
+      message: originalErrorMsg || 'Não foi possível verificar atualizações no GitHub.',
+    })
+  } finally {
+    clearTimeout(timeout)
+  }
+}
+
+let updaterInitialized = false
+let checkInFlight = false
+
+function setupAutoUpdater(): void {
+  if (updaterInitialized) return
+  updaterInitialized = true
+
+  autoUpdater.autoDownload = true
+  autoUpdater.autoInstallOnAppQuit = true
+  autoUpdater.allowPrerelease = false
+
+  // Trata builds Windows sem certificado Authenticode evitando falha na verificação pós-download
+  ;(autoUpdater as unknown as {
+    verifyUpdateCodeSignature?: (publisherNames: string[], unescapedTempUpdateFile: string) => Promise<string | null>
+  }).verifyUpdateCodeSignature = async () => null
+
+  autoUpdater.logger = {
+    info: (msg: unknown) => writeUpdaterLog('INFO', String(msg)),
+    warn: (msg: unknown) => writeUpdaterLog('WARN', String(msg)),
+    error: (msg: unknown) => writeUpdaterLog('ERROR', String(msg)),
+    debug: (msg: unknown) => writeUpdaterLog('DEBUG', String(msg)),
+  }
+
+  writeUpdaterLog(
+    'INFO',
+    `AutoUpdater configurado (isPackaged=${app.isPackaged}, provider=github:${GITHUB_OWNER}/${GITHUB_REPO}, log=${getUpdaterLogPath()})`,
+  )
+
+  autoUpdater.on('checking-for-update', () => {
+    writeUpdaterLog('INFO', `Verificando atualizações em https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`)
+    emitUpdateState({ status: 'checking', message: 'Verificando atualizações...' })
+  })
+
+  autoUpdater.on('update-available', (info) => {
+    writeUpdaterLog('INFO', `Nova atualização disponível: v${info.version}`, info)
+    emitUpdateState({
+      status: 'available',
+      version: info.version,
+      percent: 0,
+      message: `Nova versão v${info.version} encontrada. Iniciando download...`,
+    })
+  })
+
+  autoUpdater.on('download-progress', (progress) => {
+    const pct = Math.max(0, Math.min(100, Math.round(progress.percent || 0)))
+    emitUpdateState({
+      status: 'downloading',
+      version: currentUpdateState.version,
+      percent: pct,
+      message: `Baixando atualização${currentUpdateState.version ? ` v${currentUpdateState.version}` : ''} (${pct}%)...`,
+    })
+  })
+
+  autoUpdater.on('update-not-available', (info) => {
+    checkInFlight = false
+    writeUpdaterLog('INFO', `Nenhuma atualização pendente (remota=${info?.version ?? 'atual'})`)
+    emitUpdateState({
+      status: 'up-to-date',
+      version: app.getVersion(),
+      message: `Você já está na versão mais recente (v${app.getVersion()}).`,
+    })
+  })
+
+  autoUpdater.on('update-downloaded', (info) => {
+    checkInFlight = false
+    writeUpdaterLog('INFO', `Atualização v${info.version} baixada e pronta para instalar!`, info)
+    emitUpdateState({
+      status: 'downloaded',
+      version: info.version,
+      percent: 100,
+      message: `Atualização v${info.version} pronta para instalar.`,
+    })
+  })
+
+  autoUpdater.on('error', (err) => {
+    checkInFlight = false
+    const summary = (err?.message || String(err)).split('\n')[0].slice(0, 180)
+    writeUpdaterLog('ERROR', `Erro reportado pelo electron-updater: ${summary}`, err)
+    void checkGitHubReleasesFallback(summary)
+  })
+}
+
+async function triggerUpdateCheck(manual = false): Promise<AppUpdateState> {
+  setupAutoUpdater()
+
+  if (!app.isPackaged) {
+    writeUpdaterLog('INFO', `Ignorando autoUpdater nativo em modo desenvolvimento (manual=${manual}).`)
+    if (manual) {
+      emitUpdateState({ status: 'checking', message: 'Verificando versão no GitHub Releases...' })
+      return await checkGitHubReleasesFallback('Modo de desenvolvimento local')
+    }
+    return currentUpdateState
+  }
+
+  if (checkInFlight) {
+    return currentUpdateState
+  }
+  if (currentUpdateState.status === 'downloaded') {
+    return currentUpdateState
+  }
+
+  checkInFlight = true
+  try {
+    emitUpdateState({ status: 'checking', message: 'Verificando atualizações...' })
+    await autoUpdater.checkForUpdates()
+    checkInFlight = false
+    return currentUpdateState
+  } catch (err) {
+    checkInFlight = false
+    const summary = (err instanceof Error ? err.message : String(err)).split('\n')[0].slice(0, 180)
+    writeUpdaterLog('ERROR', `Exceção em autoUpdater.checkForUpdates(): ${summary}`, err)
+    return await checkGitHubReleasesFallback(summary)
+  }
+}
+
+function prepareAndInstallUpdate(): void {
+  if (!app.isPackaged) return
+  isQuittingForUpdate = true
+  writeUpdaterLog('INFO', 'Encerrando DiscordiaHost.exe, WebSockets locais e atalhos antes de quitAndInstall(false, true)...')
+  try {
+    globalShortcut.unregisterAll()
+  } catch {
+    /* ignore */
+  }
+  // CRÍTICO: Encerra o DiscordiaHost.exe e libera qualquer arquivo bloqueado na pasta resources/
+  gamepadHost.stop(true)
+  setTimeout(() => {
+    try {
+      autoUpdater.quitAndInstall(false, true)
+    } catch (err) {
+      writeUpdaterLog('ERROR', 'Falha ao executar autoUpdater.quitAndInstall(false, true)', err)
+    }
+  }, 250)
+}
 
 function getAppIcon(): string {
   const candidates = [
@@ -410,6 +816,17 @@ function createMainWindow(): void {
     void mainWindow.loadFile(path.join(__dirname, '../dist/index.html'))
   }
 
+  // Dispara verificação automática de atualização poucos segundos após a UI terminar de carregar
+  mainWindow.webContents.once('did-finish-load', () => {
+    if (app.isPackaged) {
+      setTimeout(() => {
+        if (!isQuittingForUpdate) {
+          void triggerUpdateCheck(false)
+        }
+      }, 2800)
+    }
+  })
+
   mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
     if (!isAllowedAppUrl(targetUrl)) {
       event.preventDefault()
@@ -453,9 +870,28 @@ ipcMain.on('window:close', (event) => {
   mainWindow?.close()
 })
 
-// ─── IPC Remote Play ──────────────────────────────────────────────────────────
+// ─── IPC Remote Play & Companion ──────────────────────────────────────────────
+ipcMain.handle('companion:get-token', (event) => {
+  if (!isFromMainWindow(event)) return ''
+  return gamepadHost.getSessionToken()
+})
+
+ipcMain.handle('companion:ensure-host', (event) => {
+  if (!isFromMainWindow(event)) return false
+  return gamepadHost.ensureRunning()
+})
+
 ipcMain.on('gamepad:state', (event, payload: unknown) => {
   if (!isFromMainWindow(event)) return
+  if (
+    payload &&
+    typeof payload === 'object' &&
+    !Array.isArray(payload) &&
+    (payload as { type?: unknown }).type === 'driver:install'
+  ) {
+    gamepadHost.handlePacket({ type: 'driver:install' })
+    return
+  }
   const clean = sanitizeIpcGamepadState(payload)
   if (clean) {
     gamepadHost.handlePacket(clean)
@@ -556,33 +992,42 @@ ipcMain.on('register-global-shortcuts', (event, rawShortcuts: unknown) => {
   }
 })
 
-// ─── Auto-Update via electron-updater ─────────────────────────────────────────
-ipcMain.on('update:restart-and-install', (event) => {
-  if (!isFromMainWindow(event)) return
-  autoUpdater.quitAndInstall()
+// ─── IPC Auto-Update e Versão ─────────────────────────────────────────────────
+ipcMain.handle('app:get-version', (event) => {
+  if (!isFromMainWindow(event)) return ''
+  return app.getVersion()
 })
 
-function initAutoUpdater(): void {
-  // Executa verificação apenas em produção empacotada
-  if (!app.isPackaged) return
+ipcMain.handle('update:get-state', (event) => {
+  if (!isFromMainWindow(event)) {
+    return { status: 'idle', currentVersion: app.getVersion() } satisfies AppUpdateState
+  }
+  return currentUpdateState
+})
 
-  autoUpdater.autoDownload = true
-  autoUpdater.autoInstallOnAppQuit = true
+ipcMain.handle('update:check', async (event) => {
+  if (!isFromMainWindow(event)) {
+    return { status: 'idle', currentVersion: app.getVersion() } satisfies AppUpdateState
+  }
+  return await triggerUpdateCheck(true)
+})
 
-  autoUpdater.on('update-available', (info) => {
-    mainWindow?.webContents.send('update-available', { version: info.version })
-  })
+ipcMain.on('update:install', (event) => {
+  if (!isFromMainWindow(event)) return
+  prepareAndInstallUpdate()
+})
 
-  autoUpdater.on('update-downloaded', (info) => {
-    mainWindow?.webContents.send('update-downloaded', { version: info.version })
-  })
+ipcMain.on('update:restart-and-install', (event) => {
+  if (!isFromMainWindow(event)) return
+  prepareAndInstallUpdate()
+})
 
-  autoUpdater.on('error', (err) => {
-    console.warn('[electron-updater] Erro na verificação:', err?.message || err)
-  })
-
-  void autoUpdater.checkForUpdatesAndNotify()
-}
+ipcMain.handle('app:open-external', async (event, url: unknown) => {
+  if (!isFromMainWindow(event)) return false
+  if (!isAllowedExternalDownloadUrl(url)) return false
+  await shell.openExternal(url)
+  return true
+})
 
 // Desativa congelamento e throttling em segundo plano no Chromium
 app.commandLine.appendSwitch('disable-renderer-backgrounding')
@@ -626,9 +1071,9 @@ app.whenReady().then(() => {
     return false
   })
 
+  setupAutoUpdater()
   gamepadHost.start()
   createMainWindow()
-  initAutoUpdater()
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -637,9 +1082,14 @@ app.whenReady().then(() => {
   })
 })
 
+app.on('before-quit', () => {
+  globalShortcut.unregisterAll()
+  gamepadHost.stop(true)
+})
+
 app.on('window-all-closed', () => {
   globalShortcut.unregisterAll()
-  gamepadHost.stop()
+  gamepadHost.stop(true)
   if (process.platform !== 'darwin') {
     app.quit()
   }
@@ -647,5 +1097,5 @@ app.on('window-all-closed', () => {
 
 app.on('will-quit', () => {
   globalShortcut.unregisterAll()
-  gamepadHost.stop()
+  gamepadHost.stop(true)
 })

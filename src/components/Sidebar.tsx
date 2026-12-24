@@ -20,6 +20,7 @@ import { Avatar } from './Avatar'
 import { ParticipantMenu } from './ParticipantMenu'
 import type { ParticipantMenuAnchor } from './ParticipantMenu'
 import { useAudioSystem } from '../hooks/useAudioSystem'
+import { useAppUpdater } from '../hooks/useAppUpdater'
 import { MAX_PEERS } from '../lib/utils'
 import type { LocalState, MediaKind, PeerConnectionState, RemoteParticipant } from '../types'
 
@@ -62,6 +63,7 @@ export function Sidebar({
   const [copied, setCopied] = useState(false)
   const [activeMenu, setActiveMenu] = useState<ActiveMenuState | null>(null)
   const { sfxVolume, sfxMuted, setSfxVolume, toggleSfxMute } = useAudioSystem()
+  const { appVersion } = useAppUpdater()
   const total = participants.length + 1
   const isLocalOwner = Boolean(ownerId && local.peerId && ownerId === local.peerId)
   const menuParticipant = activeMenu ? participants.find((p) => p.peerId === activeMenu.peerId) ?? null : null
@@ -289,7 +291,8 @@ export function Sidebar({
           <div className="min-w-0 flex-1 leading-tight">
             <p className="truncate text-sm font-semibold text-dc-header">{local.name}</p>
             <p className="flex items-center gap-1 text-[11px] font-medium text-dc-green">
-              <span className="h-1.5 w-1.5 rounded-full bg-dc-green" /> Conectado via P2P
+              <span className="h-1.5 w-1.5 rounded-full bg-dc-green" /> P2P ·{' '}
+              <span className="font-mono text-[10px] text-dc-muted">v{appVersion}</span>
             </p>
           </div>
           <button

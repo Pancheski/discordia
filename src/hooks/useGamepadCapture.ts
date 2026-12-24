@@ -5,17 +5,22 @@ const DEADZONE = 0.08
 const HIGH_FREQ_POLL_MS = 8 // 120 Hz para captura instantânea sem latência
 const HEARTBEAT_INTERVAL_MS = 16 // 60 Hz de heartbeat contínuo
 
-function applyDeadzone(value: number, deadzone = DEADZONE): number {
-  if (!Number.isFinite(value)) return 0
-  if (Math.abs(value) < deadzone) return 0
-  // Re-escala suavemente de [deadzone..1] para [0..1] mantendo o sinal
-  const sign = Math.sign(value)
-  const normalized = (Math.abs(value) - deadzone) / (1 - deadzone)
-  return Number((sign * Math.min(1, Math.max(0, normalized))).toFixed(3))
+function clampAxisRaw(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 0
+  return Math.max(-1, Math.min(1, value))
 }
 
-function roundTrigger(value: number): number {
-  if (!Number.isFinite(value) || value < 0.02) return 0
+function applyDeadzone(value: unknown, deadzone = DEADZONE): number {
+  const clamped = clampAxisRaw(value)
+  if (Math.abs(clamped) < deadzone) return 0
+  // Re-escala suavemente de [deadzone..1] para [0..1] mantendo o sinal e limitando a [-1, 1]
+  const sign = Math.sign(clamped)
+  const normalized = (Math.abs(clamped) - deadzone) / (1 - deadzone)
+  return Number(Math.max(-1, Math.min(1, sign * Math.min(1, Math.max(0, normalized)))).toFixed(3))
+}
+
+function roundTrigger(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0.02) return 0
   return Number(Math.min(1, Math.max(0, value)).toFixed(3))
 }
 
@@ -100,23 +105,38 @@ export function useGamepadCapture(
       wasConnected = true
 
       // Mapeamento XInput / Standard Gamepad (17 botões: A, B, X, Y, LB, RB, LT, RT, Select, Start, L3, R3, Up, Down, Left, Right, Guide)
+      // Compatível com controles Bluetooth de Celular e Smart TV (mesmo com >17 botões ou mapping !== 'standard')
+      const rawButtons = activePad.buttons || []
       const buttons: number[] = []
       for (let i = 0; i < 17; i++) {
-        const b = activePad.buttons[i]
+        const b = i < rawButtons.length ? rawButtons[i] : undefined
         if (!b) {
           buttons.push(0)
         } else if (i === 6 || i === 7) {
           // Gatilhos analógicos LT (6) e RT (7) preservam valor contínuo [0..1]
-          buttons.push(roundTrigger(typeof b.value === 'number' ? b.value : b.pressed ? 1 : 0))
+          const rawVal = typeof b.value === 'number' && Number.isFinite(b.value) ? b.value : b.pressed ? 1 : 0
+          buttons.push(roundTrigger(rawVal))
         } else {
-          buttons.push(b.pressed || b.value > 0.5 ? 1 : 0)
+          const val = typeof b.value === 'number' && Number.isFinite(b.value) ? Math.max(0, Math.min(1, b.value)) : 0
+          buttons.push(b.pressed || val > 0.5 ? 1 : 0)
         }
       }
 
-      const lx = applyDeadzone(activePad.axes[0] ?? 0)
-      const ly = applyDeadzone(activePad.axes[1] ?? 0)
-      const rx = applyDeadzone(activePad.axes[2] ?? 0)
-      const ry = applyDeadzone(activePad.axes[3] ?? 0)
+      const rawAxes = activePad.axes || []
+      // Alguns controles Android/TV (mapping !== 'standard') expõem D-Pad nos eixos 6/7 (ou 4/5) quando botões 12..15 vêm zerados
+      if (activePad.mapping !== 'standard' && rawAxes.length >= 6) {
+        const hatX = clampAxisRaw(rawAxes.length >= 8 ? rawAxes[6] : rawAxes[4])
+        const hatY = clampAxisRaw(rawAxes.length >= 8 ? rawAxes[7] : rawAxes[5])
+        if (buttons[14] === 0 && hatX < -0.5) buttons[14] = 1
+        if (buttons[15] === 0 && hatX > 0.5) buttons[15] = 1
+        if (buttons[12] === 0 && hatY < -0.5) buttons[12] = 1
+        if (buttons[13] === 0 && hatY > 0.5) buttons[13] = 1
+      }
+
+      const lx = applyDeadzone(rawAxes[0] ?? 0)
+      const ly = applyDeadzone(rawAxes[1] ?? 0)
+      const rx = applyDeadzone(rawAxes[2] ?? 0)
+      const ry = applyDeadzone(rawAxes[3] ?? 0)
       const axes: [number, number, number, number] = [lx, ly, rx, ry]
       const triggers: [number, number] = [buttons[6] ?? 0, buttons[7] ?? 0]
 

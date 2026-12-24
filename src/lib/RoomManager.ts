@@ -46,6 +46,7 @@ import type {
   PeerMessage,
   RemoteParticipant,
   RemotePlayGrant,
+  RemotePlayState,
   RoomSnapshot,
   RoomStatus,
   RpsChoice,
@@ -117,12 +118,7 @@ export interface RoomManagerCallbacks {
   onGolfStroke: (stroke: GolfStrokeEvent | null) => void
   onGolfReset: (reset: GolfResetEvent | null) => void
   onGolfHole: (hole: GolfHoleEvent | null) => void
-  onRemotePlayChange: (state: {
-    grant: RemotePlayGrant | null
-    companionConnected: boolean
-    driverReady: boolean
-    installingDriver: boolean
-  }) => void
+  onRemotePlayChange: (state: RemotePlayState) => void
 }
 
 const DISCOVERY_INTERVAL_MS = 3000
@@ -183,9 +179,14 @@ export class RoomManager {
   private remoteControllers: Record<string, number> = {}
   private remotePlayGrant: RemotePlayGrant | null = null
   private companionWs: WebSocket | null = null
-  private companionConnected = typeof window !== 'undefined' && Boolean(window.electron?.isElectron)
-  private driverReady = typeof window !== 'undefined' && Boolean(window.electron?.isElectron)
+  private companionConnected = false
+  private driverReady = false
   private installingDriver = false
+  private companionError: string | null = null
+  private packetsReceived = 0
+  private lastPacketAt = 0
+  private remotePlayEmitTimer: number | null = null
+  private companionPendingQueue: string[] = []
   private companionRetryTimer: number | null = null
   private ownerId: string | null = null
   private ownerUnsub: (() => void) | null = null
@@ -1264,11 +1265,7 @@ export class RoomManager {
   connectCompanionBridge(): void {
     if (this.destroyed) return
     if (typeof window !== 'undefined' && window.electron?.isElectron) {
-      if (!this.companionConnected) {
-        this.companionConnected = true
-        this.notifyRemotePlay()
-      }
-      return
+      void window.electron.ensureCompanionHost?.().catch(() => undefined)
     }
     if (
       this.companionWs &&
@@ -1282,117 +1279,183 @@ export class RoomManager {
       this.companionRetryTimer = null
     }
 
-    let ws: WebSocket
-    try {
-      ws = new WebSocket(COMPANION_WS_URL)
-    } catch {
-      this.companionConnected = false
-      this.notifyRemotePlay()
-      this.scheduleCompanionReconnect()
-      return
-    }
-
-    this.companionWs = ws
-
-    ws.onopen = () => {
-      if (this.destroyed || this.companionWs !== ws) {
-        ws.close()
+    const openSocket = async () => {
+      if (this.destroyed) return
+      if (
+        this.companionWs &&
+        (this.companionWs.readyState === WebSocket.OPEN || this.companionWs.readyState === WebSocket.CONNECTING)
+      ) {
         return
       }
-      const wasConnected = this.companionConnected
-      this.companionConnected = true
-      try {
-        ws.send(JSON.stringify({ type: 'gamepad:ping' }))
-      } catch {
-        /* ignore */
-      }
-      this.notifyRemotePlay()
-      if (!wasConnected) {
-        this.toast('success', '🟢 Discordia Host detectado — Pronto para jogar!')
-      }
-    }
 
-    ws.onmessage = (ev) => {
+      let token = ''
+      if (typeof window !== 'undefined' && window.electron?.getCompanionToken) {
+        try {
+          token = (await window.electron.getCompanionToken()) || ''
+        } catch {
+          token = ''
+        }
+      }
+      if (this.destroyed) return
+
+      let ws: WebSocket
       try {
-        const msg = JSON.parse(ev.data as string)
-        if (msg.type === 'companion:status' || msg.type === 'gamepad:pong') {
-          if (typeof msg.driverReady === 'boolean') {
-            const wasReady = this.driverReady
-            this.driverReady = msg.driverReady
-            if (!wasReady && this.driverReady) {
-              this.toast('success', '🟢 Driver ViGEmBus instalado e pronto!')
-            }
+        ws = new WebSocket(COMPANION_WS_URL)
+      } catch (err) {
+        this.companionConnected = false
+        this.driverReady = false
+        this.companionError = `Falha ao abrir WebSocket ${COMPANION_WS_URL}: ${describeError(err)}`
+        this.notifyRemotePlay()
+        this.scheduleCompanionReconnect()
+        return
+      }
+
+      this.companionWs = ws
+
+      ws.onopen = () => {
+        if (this.destroyed || this.companionWs !== ws) {
+          ws.close()
+          return
+        }
+        const wasConnected = this.companionConnected
+        this.companionConnected = true
+        this.companionError = null
+        try {
+          if (token) {
+            ws.send(JSON.stringify({ type: 'auth', token }))
           }
-          if (msg.installed) {
+          ws.send(JSON.stringify({ type: 'gamepad:ping' }))
+          while (this.companionPendingQueue.length > 0) {
+            const nextMsg = this.companionPendingQueue.shift()
+            if (nextMsg) ws.send(nextMsg)
+          }
+          // Re-sincroniza slots ativos caso o socket tenha reconectado
+          for (const slot of Object.values(this.remoteControllers)) {
+            ws.send(JSON.stringify({ type: 'gamepad:connect', slot }))
+          }
+        } catch {
+          /* ignore */
+        }
+        this.notifyRemotePlay()
+        if (!wasConnected && !window.electron?.isElectron) {
+          this.toast('success', '🟢 Discordia Host conectado em ws://127.0.0.1:8765!')
+        }
+      }
+
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data as string) as {
+            type?: string
+            driverReady?: boolean
+            installed?: boolean
+            error?: string
+            message?: string
+          }
+          if (msg.type === 'companion:status' || msg.type === 'gamepad:pong') {
+            if (typeof msg.driverReady === 'boolean') {
+              const wasReady = this.driverReady
+              this.driverReady = msg.driverReady
+              if (msg.driverReady) {
+                this.companionError = null
+                if (!wasReady && msg.installed) {
+                  this.toast('success', '🟢 Driver ViGEmBus instalado e conectado ao barramento!')
+                }
+              } else if (typeof msg.error === 'string' && msg.error) {
+                this.companionError = msg.error
+              }
+            }
+            if (msg.installed) {
+              this.installingDriver = false
+            }
+            this.notifyRemotePlay()
+          } else if (msg.type === 'companion:error') {
+            const errText = typeof msg.message === 'string' && msg.message ? msg.message : 'Erro no DiscordiaHost.'
+            this.companionError = errText
+            if (typeof msg.driverReady === 'boolean') {
+              this.driverReady = msg.driverReady
+            }
             this.installingDriver = false
+            this.notifyRemotePlay()
+          } else if (msg.type === 'gamepad:ack') {
+            if (typeof msg.driverReady === 'boolean') {
+              this.driverReady = msg.driverReady
+            }
+            this.companionError = null
+            this.notifyRemotePlay()
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+
+      ws.onclose = (ev) => {
+        if (this.companionWs === ws) {
+          this.companionWs = null
+          this.companionConnected = false
+          this.driverReady = false
+          if (ev.code === 1008 && ev.reason) {
+            this.companionError = `Conexão recusada pelo DiscordiaHost (${ev.reason}).`
+          }
+          this.notifyRemotePlay()
+          if (
+            (typeof window !== 'undefined' && Boolean(window.electron?.isElectron)) ||
+            (this.remotePlayGrant?.hostId === this.local.peerId && Object.keys(this.remoteControllers).length > 0)
+          ) {
+            this.scheduleCompanionReconnect()
+          }
+        }
+      }
+
+      ws.onerror = () => {
+        if (this.companionWs === ws) {
+          this.companionConnected = false
+          this.driverReady = false
+          if (!this.companionError) {
+            this.companionError = 'Não foi possível conectar a ws://127.0.0.1:8765 (DiscordiaHost inativo).'
           }
           this.notifyRemotePlay()
         }
-      } catch {
-        /* ignore */
       }
     }
 
-    ws.onclose = () => {
-      if (this.companionWs === ws) {
-        this.companionWs = null
-        this.companionConnected = false
-        this.notifyRemotePlay()
-        if (this.remotePlayGrant?.hostId === this.local.peerId && Object.keys(this.remoteControllers).length > 0) {
-          this.scheduleCompanionReconnect()
-        }
-      }
-    }
-
-    ws.onerror = () => {
-      if (this.companionWs === ws) {
-        this.companionConnected = false
-        this.notifyRemotePlay()
-      }
-    }
+    void openSocket()
   }
 
   private scheduleCompanionReconnect(): void {
     if (this.destroyed || this.companionRetryTimer !== null) return
-    if (typeof window !== 'undefined' && window.electron?.isElectron) return
     this.companionRetryTimer = window.setTimeout(() => {
       this.companionRetryTimer = null
       if (this.destroyed) return
-      if (this.remotePlayGrant?.hostId === this.local.peerId && Object.keys(this.remoteControllers).length > 0) {
+      if (
+        (typeof window !== 'undefined' && Boolean(window.electron?.isElectron)) ||
+        (this.remotePlayGrant?.hostId === this.local.peerId && Object.keys(this.remoteControllers).length > 0)
+      ) {
         this.connectCompanionBridge()
       }
     }, 1500)
   }
 
   private sendCompanionControl(msg: { type: string; slot?: number; [k: string]: unknown }): void {
-    if (typeof window !== 'undefined' && window.electron?.isElectron) {
-      if (msg.type === 'gamepad:connect' && typeof msg.slot === 'number') {
-        window.electron.connectGamepadSlot?.(msg.slot)
-      } else if (msg.type === 'gamepad:disconnect' && typeof msg.slot === 'number') {
-        window.electron.disconnectGamepadSlot?.(msg.slot)
-      } else if (msg.type === 'gamepad:release') {
-        window.electron.releaseGamepad(msg.slot)
-      }
-      return
-    }
-
+    const serialized = JSON.stringify(msg)
     if (this.companionWs && this.companionWs.readyState === WebSocket.OPEN) {
       try {
-        this.companionWs.send(JSON.stringify(msg))
+        this.companionWs.send(serialized)
+        return
       } catch {
-        /* ignore */
+        /* fallback queue */
       }
     }
+    if (this.companionPendingQueue.length < 16) {
+      this.companionPendingQueue.push(serialized)
+    }
+    this.connectCompanionBridge()
   }
 
   private sendCompanionRelease(slot?: number): void {
-    if (typeof window !== 'undefined' && window.electron?.isElectron) {
-      window.electron.releaseGamepad(slot)
-      return
-    }
+    const payload = { type: 'gamepad:release', ...(slot ? { slot } : {}) }
     if (this.companionWs && this.companionWs.readyState === WebSocket.OPEN) {
       try {
-        this.companionWs.send(JSON.stringify({ type: 'gamepad:release', ...(slot ? { slot } : {}) }))
+        this.companionWs.send(JSON.stringify(payload))
       } catch {
         /* ignore */
       }
@@ -1404,6 +1467,11 @@ export class RoomManager {
       window.clearTimeout(this.companionRetryTimer)
       this.companionRetryTimer = null
     }
+    if (this.remotePlayEmitTimer !== null) {
+      window.clearTimeout(this.remotePlayEmitTimer)
+      this.remotePlayEmitTimer = null
+    }
+    this.companionPendingQueue = []
     this.sendCompanionRelease()
     if (this.companionWs) {
       const ws = this.companionWs
@@ -1414,40 +1482,184 @@ export class RoomManager {
         /* ignore */
       }
     }
-    this.companionConnected = typeof window !== 'undefined' && Boolean(window.electron?.isElectron)
+    this.companionConnected = false
+    this.driverReady = false
   }
 
   installVigemDriver(): void {
     if (this.destroyed) return
     this.installingDriver = true
+    this.companionError = null
     this.notifyRemotePlay()
 
-    if (typeof window !== 'undefined' && window.electron?.isElectron) {
-      try {
-        window.electron.sendGamepadState({ type: 'driver:install' })
-        this.toast('info', '⚙️ Iniciando instalação do driver ViGEmBus... Permita a execução do Windows caso solicitado.')
-      } catch {
-        this.installingDriver = false
-        this.notifyRemotePlay()
-      }
-      return
-    }
-
     if (!this.companionWs || this.companionWs.readyState !== WebSocket.OPEN) {
-      this.connectCompanionBridge()
-      this.toast('warning', 'Conectando ao Discordia Host... Clique novamente em instantes.')
-      this.installingDriver = false
-      this.notifyRemotePlay()
+      this.sendCompanionControl({ type: 'driver:install' })
+      this.toast('info', '⚙️ Conectando ao DiscordiaHost e solicitando instalação do driver ViGEmBus...')
       return
     }
 
     try {
       this.companionWs.send(JSON.stringify({ type: 'driver:install' }))
-      this.toast('info', '⚙️ Iniciando instalação do driver ViGEmBus... Permita a execução do Windows caso solicitado.')
-    } catch {
+      this.toast('info', '⚙️ Iniciando instalação do driver ViGEmBus... Confirme o prompt do Windows (UAC).')
+    } catch (err) {
       this.installingDriver = false
+      this.companionError = `Falha ao solicitar instalação: ${describeError(err)}`
       this.notifyRemotePlay()
     }
+  }
+
+  /**
+   * Teste ponta a ponta direto em `ws://127.0.0.1:8765`:
+   * Envia `gamepad:connect` (Slot 1) + pulso real de 500ms no botão A e aguarda confirmação do ViGEmBus.
+   */
+  async testCompanionController(): Promise<{ ok: boolean; message: string }> {
+    if (typeof window !== 'undefined' && window.electron?.isElectron) {
+      await window.electron.ensureCompanionHost?.().catch(() => undefined)
+    }
+
+    let token = ''
+    if (typeof window !== 'undefined' && window.electron?.getCompanionToken) {
+      try {
+        token = (await window.electron.getCompanionToken()) || ''
+      } catch {
+        token = ''
+      }
+    }
+
+    return new Promise((resolve) => {
+      let settled = false
+      let ws: WebSocket | null = null
+      let pulseTimer: number | null = null
+
+      const finish = (ok: boolean, message: string) => {
+        if (settled) return
+        settled = true
+        window.clearTimeout(timeoutId)
+        if (pulseTimer !== null) window.clearTimeout(pulseTimer)
+        if (ws) {
+          try {
+            ws.close()
+          } catch {
+            /* ignore */
+          }
+        }
+        if (ok) {
+          this.companionConnected = true
+          this.driverReady = true
+          this.companionError = null
+        } else {
+          this.companionError = message
+        }
+        this.notifyRemotePlay()
+        this.connectCompanionBridge()
+        resolve({ ok, message })
+      }
+
+      const timeoutId = window.setTimeout(() => {
+        finish(false, 'Timeout ao aguardar resposta de ws://127.0.0.1:8765 (verifique se o DiscordiaHost está ativo).')
+      }, 4500)
+
+      try {
+        ws = new WebSocket(COMPANION_WS_URL)
+      } catch (err) {
+        finish(false, `Erro ao conectar em ${COMPANION_WS_URL}: ${describeError(err)}`)
+        return
+      }
+
+      let stage: 'connecting' | 'pressing' | 'releasing' = 'connecting'
+
+      ws.onopen = () => {
+        if (!ws || settled) return
+        try {
+          if (token) {
+            ws.send(JSON.stringify({ type: 'auth', token }))
+          }
+          ws.send(JSON.stringify({ type: 'gamepad:connect', slot: 1, ack: true }))
+        } catch (err) {
+          finish(false, `Falha ao enviar gamepad:connect: ${describeError(err)}`)
+        }
+      }
+
+      ws.onmessage = (ev) => {
+        if (!ws || settled) return
+        try {
+          const msg = JSON.parse(ev.data as string) as {
+            type?: string
+            action?: string
+            message?: string
+            error?: string
+            driverReady?: boolean
+          }
+
+          if (msg.type === 'companion:error') {
+            finish(false, msg.message || 'Erro retornado pelo DiscordiaHost / ViGEmBus.')
+            return
+          }
+
+          if (msg.type === 'gamepad:ack' && msg.action === 'gamepad:connect' && stage === 'connecting') {
+            stage = 'pressing'
+            const pressedButtons = [1, ...Array.from({ length: 16 }, () => 0)]
+            ws.send(
+              JSON.stringify({
+                type: 'gamepad:state',
+                slot: 1,
+                player: 1,
+                buttons: pressedButtons,
+                axes: [0, 0, 0, 0],
+                triggers: [0, 0],
+                ack: true,
+              }),
+            )
+            return
+          }
+
+          if (msg.type === 'gamepad:ack' && msg.action === 'gamepad:state' && stage === 'pressing') {
+            stage = 'releasing'
+            pulseTimer = window.setTimeout(() => {
+              if (!ws || settled || ws.readyState !== WebSocket.OPEN) return
+              const releasedButtons = Array.from({ length: 17 }, () => 0)
+              ws.send(
+                JSON.stringify({
+                  type: 'gamepad:state',
+                  slot: 1,
+                  player: 1,
+                  buttons: releasedButtons,
+                  axes: [0, 0, 0, 0],
+                  triggers: [0, 0],
+                  ack: true,
+                }),
+              )
+            }, 500)
+            return
+          }
+
+          if (msg.type === 'gamepad:ack' && msg.action === 'gamepad:state' && stage === 'releasing') {
+            finish(true, 'OK — Slot 1 conectado e pulso de 500ms no botão A entregue ao ViGEmBus!')
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+
+      ws.onerror = () => {
+        finish(false, 'Não foi possível conectar ao WebSocket local ws://127.0.0.1:8765.')
+      }
+
+      ws.onclose = (ev) => {
+        if (!settled) {
+          const reason = ev.reason ? ` (${ev.reason})` : ` (código ${ev.code})`
+          finish(false, `Conexão encerrada antes de concluir o teste${reason}.`)
+        }
+      }
+    })
+  }
+
+  private notifyRemotePlayThrottled(): void {
+    if (this.remotePlayEmitTimer !== null || this.destroyed) return
+    this.remotePlayEmitTimer = window.setTimeout(() => {
+      this.remotePlayEmitTimer = null
+      if (!this.destroyed) this.notifyRemotePlay()
+    }, 150)
   }
 
   private notifyRemotePlay(): void {
@@ -1461,6 +1673,9 @@ export class RoomManager {
       companionConnected: this.companionConnected,
       driverReady: this.driverReady,
       installingDriver: this.installingDriver,
+      companionError: this.companionError,
+      packetsReceived: this.packetsReceived,
+      lastPacketAt: this.lastPacketAt,
     })
   }
 
@@ -2350,18 +2565,13 @@ export class RoomManager {
       return
     }
 
-    // Type Guard estrito: descarta campos desconhecidos e restringe botões/eixos às faixas válidas
+    // Type Guard resiliente: normaliza botões (17, 0..1) e eixos (4, -1..1) sem descartar controles mobile/TV
     const cleanPacket = sanitizeGamepadPayload(parsed, slot)
     if (!cleanPacket) return
 
-    if (typeof window !== 'undefined' && window.electron?.isElectron) {
-      try {
-        window.electron.sendGamepadState(cleanPacket)
-      } catch {
-        /* ignore */
-      }
-      return
-    }
+    this.packetsReceived++
+    this.lastPacketAt = Date.now()
+    this.notifyRemotePlayThrottled()
 
     if (!this.companionWs || this.companionWs.readyState !== WebSocket.OPEN) {
       this.connectCompanionBridge()

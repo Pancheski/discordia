@@ -92,8 +92,9 @@ function isValidSlot(v: unknown): v is number {
 }
 
 /**
- * Type Guard estrito para pacotes `gamepad:state`.
- * Descarta propriedades desconhecidas e garante limites numéricos de controle (botões 0..1, eixos -1..1).
+ * Type Guard resiliente para pacotes `gamepad:state` (compatível com Celulares, Smart TVs e Desktop).
+ * Não descarta pacotes com >17 botões, <4 ou >4 eixos ou floats levemente fora de [-1, 1]:
+ * fatia os arrays para o tamanho esperado e aplica clamp estrito em botões (0..1) e eixos (-1..1).
  */
 export function sanitizeGamepadPayload(raw: unknown, authorizedSlot: number): SanitizedGamepadPacket | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
@@ -102,19 +103,25 @@ export function sanitizeGamepadPayload(raw: unknown, authorizedSlot: number): Sa
   const obj = raw as Record<string, unknown>
   if (obj.type !== undefined && obj.type !== 'gamepad:state') return null
 
-  if (!Array.isArray(obj.buttons) || obj.buttons.length > MAX_GAMEPAD_BUTTONS) return null
-  if (!Array.isArray(obj.axes) || obj.axes.length !== 4) return null
+  if (!Array.isArray(obj.buttons) || !Array.isArray(obj.axes)) return null
 
+  const slicedButtons = obj.buttons.slice(0, MAX_GAMEPAD_BUTTONS)
   const buttons: number[] = []
-  for (const b of obj.buttons) {
-    if (!isFiniteNumber(b)) return null
-    buttons.push(clampNum(b, 0, 1))
+  for (let i = 0; i < MAX_GAMEPAD_BUTTONS; i++) {
+    const b = i < slicedButtons.length ? slicedButtons[i] : 0
+    if (typeof b === 'boolean') {
+      buttons.push(b ? 1 : 0)
+    } else if (isFiniteNumber(b)) {
+      buttons.push(clampNum(b, 0, 1))
+    } else {
+      buttons.push(0)
+    }
   }
 
-  const axesRaw: number[] = []
-  for (const a of obj.axes) {
-    if (!isFiniteNumber(a)) return null
-    axesRaw.push(clampNum(a, -1, 1))
+  const axesTuple: [number, number, number, number] = [0, 0, 0, 0]
+  for (let i = 0; i < 4; i++) {
+    const a = i < obj.axes.length ? obj.axes[i] : 0
+    axesTuple[i] = isFiniteNumber(a) ? clampNum(a, -1, 1) : 0
   }
 
   const packet: SanitizedGamepadPacket = {
@@ -122,13 +129,15 @@ export function sanitizeGamepadPayload(raw: unknown, authorizedSlot: number): Sa
     slot: authorizedSlot,
     player: authorizedSlot,
     buttons,
-    axes: [axesRaw[0], axesRaw[1], axesRaw[2], axesRaw[3]],
+    axes: axesTuple,
   }
 
-  if (obj.triggers !== undefined) {
-    if (!Array.isArray(obj.triggers) || obj.triggers.length !== 2) return null
-    if (!isFiniteNumber(obj.triggers[0]) || !isFiniteNumber(obj.triggers[1])) return null
-    packet.triggers = [clampNum(obj.triggers[0], 0, 1), clampNum(obj.triggers[1], 0, 1)]
+  if (Array.isArray(obj.triggers) && obj.triggers.length >= 2) {
+    const lt = isFiniteNumber(obj.triggers[0]) ? clampNum(obj.triggers[0], 0, 1) : buttons[6]
+    const rt = isFiniteNumber(obj.triggers[1]) ? clampNum(obj.triggers[1], 0, 1) : buttons[7]
+    packet.triggers = [lt, rt]
+  } else {
+    packet.triggers = [buttons[6] ?? 0, buttons[7] ?? 0]
   }
 
   return packet

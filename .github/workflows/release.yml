@@ -7,16 +7,16 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Tag da versão para publicar no GitHub Releases (ex: v1.0.0)'
+        description: 'Tag da versão para publicar no GitHub Releases (ex: v1.0.19)'
         required: false
-        default: 'v1.0.0'
+        default: 'v1.0.19'
 
 permissions:
   contents: write
 
 jobs:
   build-windows:
-    name: Build Windows Installer (NSIS)
+    name: Build Windows Installer (NSIS + Auto-Update)
     runs-on: windows-latest
     timeout-minutes: 15
 
@@ -36,6 +36,22 @@ jobs:
           node-version: '22'
           cache: 'npm'
 
+      - name: Sincronizar version do package.json com a tag do Git
+        shell: pwsh
+        run: |
+          $rawTag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.tag_name }}" }
+          if ([string]::IsNullOrWhiteSpace($rawTag)) {
+            $rawTag = "v1.0.0"
+          }
+          $cleanVersion = $rawTag.Trim() -replace '^[vV]', ''
+          Write-Host "Sincronizando package.json version -> $cleanVersion (tag: $rawTag)"
+          node -e "const fs = require('fs'); const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')); pkg.version = process.argv[1]; fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');" "$cleanVersion"
+          $verified = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($verified -ne $cleanVersion) {
+            Write-Error "Falha ao sincronizar versão no package.json (esperado: $cleanVersion, atual: $verified)"
+            exit 1
+          }
+
       - name: Instalar dependências Python e compilar motor ViGEmBus (DiscordiaHost.exe)
         shell: pwsh
         env:
@@ -49,7 +65,7 @@ jobs:
       - name: Instalar dependências Node.js
         run: npm ci
 
-      - name: Compilar instalador Desktop (Discordia-Setup.exe)
+      - name: Compilar instalador Desktop (Discordia-Setup.exe + latest.yml + .blockmap)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -60,29 +76,42 @@ jobs:
           VITE_PRESENCE_ROOT: ${{ secrets.VITE_PRESENCE_ROOT || 'discordia_rooms' }}
         run: npm run build:exe
 
-      - name: Verificar artefatos gerados e compactar em .zip
+      - name: Validar artefatos do Auto-Updater (Discordia-Setup.exe, .blockmap e latest.yml)
         shell: pwsh
         run: |
-          if (!(Test-Path "release/Discordia-Setup.exe")) {
-            Write-Error "release/Discordia-Setup.exe não foi encontrado após o build!"
+          $requiredFiles = @(
+            "release/Discordia-Setup.exe",
+            "release/Discordia-Setup.exe.blockmap",
+            "release/latest.yml"
+          )
+          foreach ($file in $requiredFiles) {
+            if (!(Test-Path $file)) {
+              Write-Error "Artefato obrigatório do Auto-Update não encontrado: $file"
+              exit 1
+            }
+            Get-Item $file | Select-Object FullName, Length
+          }
+          Write-Host "--- Conteúdo de release/latest.yml ---"
+          $latestYml = Get-Content "release/latest.yml" -Raw
+          Write-Host $latestYml
+          if ($latestYml -notmatch "Discordia-Setup\.exe") {
+            Write-Error "release/latest.yml não referencia Discordia-Setup.exe!"
             exit 1
           }
-          Get-Item "release/Discordia-Setup.exe" | Select-Object FullName, Length
-          Copy-Item "release/Discordia-Setup.exe" "release/Discordia.exe" -Force
           Compress-Archive -Path "release/Discordia-Setup.exe" -DestinationPath "release/Discordia-Windows.zip" -Force
-          Get-Item "release/Discordia-Windows.zip" | Select-Object FullName, Length
 
-      - name: Publicar Release no GitHub (Discordia-Setup.exe e Discordia-Windows.zip)
+      - name: Publicar Release Oficial no GitHub com metadados do electron-updater
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name || 'v1.0.0' }}
-          name: Discordia ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name || 'v1.0.0' }}
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name || 'v1.0.19' }}
+          name: Discordia ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name || 'v1.0.19' }}
           generate_release_notes: true
           draft: false
           prerelease: false
           files: |
             release/Discordia-Setup.exe
-            release/Discordia.exe
+            release/Discordia-Setup.exe.blockmap
+            release/latest.yml
             release/Discordia-Windows.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

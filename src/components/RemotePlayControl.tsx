@@ -1,5 +1,17 @@
 import { useEffect, useState } from 'react'
-import { AlertTriangle, Check, Download, Gamepad2, Power, ShieldCheck, UserCheck, Wrench } from 'lucide-react'
+import {
+  Activity,
+  AlertTriangle,
+  Check,
+  Download,
+  Gamepad2,
+  Play,
+  Power,
+  RefreshCw,
+  ShieldCheck,
+  UserCheck,
+  Wrench,
+} from 'lucide-react'
 import { Modal } from './Modal'
 import { useGamepadCapture } from '../hooks/useGamepadCapture'
 import type { GamepadStatePayload, RemoteParticipant, RemotePlayGrant } from '../types'
@@ -11,6 +23,9 @@ interface RemotePlayControlProps {
   companionConnected: boolean
   driverReady?: boolean
   installingDriver?: boolean
+  companionError?: string | null
+  packetsReceived?: number
+  lastPacketAt?: number
   modalOpen: boolean
   onCloseModal: () => void
   onGrantGuest: (guestId: string | null) => void
@@ -18,6 +33,7 @@ interface RemotePlayControlProps {
   onSendGamepadState: (payload: GamepadStatePayload) => void
   onRetryCompanion: () => void
   onInstallDriver?: () => void
+  onTestController?: () => Promise<{ ok: boolean; message: string }>
 }
 
 const BUTTON_BADGES: { index: number; label: string; color: string }[] = [
@@ -48,8 +64,11 @@ export function RemotePlayControl({
   participants,
   grant,
   companionConnected,
-  driverReady = true,
+  driverReady = false,
   installingDriver = false,
+  companionError = null,
+  packetsReceived = 0,
+  lastPacketAt = 0,
   modalOpen,
   onCloseModal,
   onGrantGuest,
@@ -57,10 +76,38 @@ export function RemotePlayControl({
   onSendGamepadState,
   onRetryCompanion,
   onInstallDriver,
+  onTestController,
 }: RemotePlayControlProps) {
   const [hudExpanded, setHudExpanded] = useState(true)
+  const [testingSlot, setTestingSlot] = useState(false)
+  const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null)
+  const [nowTick, setNowTick] = useState(() => Date.now())
   const isNativeDesktop = typeof window !== 'undefined' && Boolean(window.electron?.isElectron)
-  const hostReady = (isNativeDesktop || companionConnected) && driverReady !== false
+  const hostReady = companionConnected && driverReady === true
+  const isReceivingPacketsNow = lastPacketAt > 0 && nowTick - lastPacketAt < 1500
+
+  useEffect(() => {
+    if (!modalOpen && !(grant && grant.hostId === localPeerId)) return
+    const interval = window.setInterval(() => setNowTick(Date.now()), 500)
+    return () => window.clearInterval(interval)
+  }, [modalOpen, grant, localPeerId])
+
+  const handleRunTest = async () => {
+    if (!onTestController || testingSlot) return
+    setTestingSlot(true)
+    setTestResult(null)
+    try {
+      const res = await onTestController()
+      setTestResult(res)
+    } catch (err) {
+      setTestResult({
+        ok: false,
+        message: err instanceof Error ? err.message : String(err),
+      })
+    } finally {
+      setTestingSlot(false)
+    }
+  }
 
   const controllers = grant?.controllers || {}
   const activeCount = Object.keys(controllers).length
@@ -98,21 +145,56 @@ export function RemotePlayControl({
 
   return (
     <>
-      {/* No aplicativo desktop nativo (Electron), nunca exibe banners de instalação */}
-      {isHost && !hostReady && (
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-1.5 text-xs text-amber-200">
-          <span className="inline-flex items-center gap-2 font-medium">
-            <AlertTriangle size={14} className="shrink-0 text-amber-400" />
-            <span>Discordia Host não detectado.</span>
-          </span>
-          <a
-            href={HOST_EXE_URL}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500/25 px-3 py-1 text-[11px] font-bold text-white ring-1 ring-amber-400/40 transition hover:bg-amber-500/40"
-          >
-            <Download size={12} /> Baixar Discordia (.exe)
-          </a>
+      {/* Banner de diagnóstico rápido quando este PC é o Host do Remote Play */}
+      {isHost && (
+        <div
+          className={`flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-1.5 text-xs ${
+            hostReady
+              ? 'border-emerald-500/30 bg-emerald-950/30 text-emerald-100'
+              : 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-2.5">
+            {hostReady ? (
+              <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-300">
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    isReceivingPacketsNow ? 'bg-emerald-400 animate-ping' : 'bg-emerald-400'
+                  }`}
+                />
+                <span>Host Remote Play ativo ({activeCount}/4)</span>
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 font-medium text-amber-200">
+                <AlertTriangle size={14} className="shrink-0 text-amber-400" />
+                <span>
+                  {!companionConnected
+                    ? 'DiscordiaHost desconectado (ws://127.0.0.1:8765).'
+                    : 'Driver ViGEmBus ausente ou inativo no Windows.'}
+                </span>
+              </span>
+            )}
+            <span className="rounded bg-black/40 px-2 py-0.5 font-mono text-[11px] text-white/90">
+              Pacotes recebidos: <b>{packetsReceived}</b>
+              {isReceivingPacketsNow && companionConnected && driverReady ? ' · encaminhando' : ''}
+            </span>
+            {companionError && (
+              <span className="truncate max-w-md font-mono text-[11px] text-rose-300" title={companionError}>
+                Erro: {companionError}
+              </span>
+            )}
+          </div>
+
+          {!hostReady && !companionConnected && !isNativeDesktop && (
+            <a
+              href={HOST_EXE_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500/25 px-3 py-1 text-[11px] font-bold text-white ring-1 ring-amber-400/40 transition hover:bg-amber-500/40"
+            >
+              <Download size={12} /> Baixar Discordia (.exe)
+            </a>
+          )}
         </div>
       )}
 
@@ -259,60 +341,150 @@ export function RemotePlayControl({
         }
       >
         <div className="space-y-4">
-          {(!isNativeDesktop || !driverReady) && (
-            <div
-              className={`flex items-center justify-between gap-3 rounded-xl border p-3 text-xs transition-colors ${
-                hostReady
-                  ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-100'
-                  : 'border-amber-500/40 bg-amber-500/10 text-amber-100'
-              }`}
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
+          {/* Painel de Diagnóstico Real (WebSocket + ViGEmBus + Pacotes + Teste Slot 1) */}
+          <div
+            className={`space-y-3 rounded-xl border p-3.5 text-xs transition-colors ${
+              hostReady
+                ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-100'
+                : 'border-amber-500/40 bg-amber-500/10 text-amber-100'
+            }`}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0">
                 {hostReady ? (
-                  <ShieldCheck size={18} className="shrink-0 text-emerald-400" />
+                  <ShieldCheck size={18} className="mt-0.5 shrink-0 text-emerald-400" />
                 ) : (
-                  <AlertTriangle size={18} className="shrink-0 text-amber-400" />
+                  <AlertTriangle size={18} className="mt-0.5 shrink-0 text-amber-400" />
                 )}
-                <div className="min-w-0">
-                  <span className="font-bold text-white block">
+                <div className="min-w-0 space-y-1">
+                  <span className="block font-bold text-white">
                     {hostReady
-                      ? '🟢 Pronto para jogar'
-                      : companionConnected || isNativeDesktop
-                        ? 'Driver de Controle não detectado'
-                        : 'Desconectado'}
+                      ? '🟢 Pronto para jogar (Companion + ViGEmBus Ativos)'
+                      : companionConnected
+                        ? '🟡 Companion conectado, mas Driver ViGEmBus inativo'
+                        : '🔴 Companion desconectado (ws://127.0.0.1:8765)'}
                   </span>
-                  {!hostReady && (companionConnected || isNativeDesktop) && (
-                    <span className="text-[11px] text-amber-200/80">
-                      Necessário para emular controles Xbox 360 no Windows.
+                  <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                    <span
+                      className={`rounded px-1.5 py-0.5 ${
+                        companionConnected ? 'bg-emerald-500/25 text-emerald-200' : 'bg-rose-500/25 text-rose-200'
+                      }`}
+                    >
+                      WS 127.0.0.1:8765: {companionConnected ? 'ONLINE' : 'OFFLINE'}
                     </span>
-                  )}
+                    <span
+                      className={`rounded px-1.5 py-0.5 ${
+                        driverReady ? 'bg-emerald-500/25 text-emerald-200' : 'bg-amber-500/25 text-amber-200'
+                      }`}
+                    >
+                      ViGEmBus: {driverReady ? 'PRONTO' : 'AUSENTE'}
+                    </span>
+                  </div>
                 </div>
               </div>
 
-              {!hostReady && (companionConnected || isNativeDesktop) && onInstallDriver && (
+              <button
+                type="button"
+                onClick={onRetryCompanion}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1.5 text-[11px] font-semibold text-white transition hover:bg-white/20"
+                title="Reconectar ao ws://127.0.0.1:8765"
+              >
+                <RefreshCw size={12} />
+                <span>Reconectar</span>
+              </button>
+            </div>
+
+            {/* Contador de pacotes recebidos do convidado */}
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-black/35 px-3 py-2">
+              <span className="inline-flex items-center gap-2 text-[11px] text-dc-text">
+                <Activity
+                  size={14}
+                  className={isReceivingPacketsNow ? 'text-emerald-400 animate-pulse' : 'text-dc-muted'}
+                />
+                <span>
+                  Pacotes recebidos: <strong className="font-mono text-white">{packetsReceived}</strong>
+                </span>
+              </span>
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                  isReceivingPacketsNow
+                    ? hostReady
+                      ? 'bg-emerald-500/25 text-emerald-300'
+                      : 'bg-amber-500/25 text-amber-300'
+                    : 'bg-white/5 text-dc-muted'
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    isReceivingPacketsNow ? 'bg-emerald-400 animate-ping' : 'bg-dc-faint'
+                  }`}
+                />
+                {isReceivingPacketsNow
+                  ? hostReady
+                    ? 'Recebendo e encaminhando'
+                    : 'Recebendo (aguardando driver)'
+                  : 'Sem comandos no momento'}
+              </span>
+            </div>
+
+            {companionError && (
+              <div className="rounded-lg border border-rose-500/40 bg-rose-950/60 px-3 py-2 font-mono text-[11px] leading-snug text-rose-200 break-words">
+                <strong className="text-rose-100">Erro reportado: </strong>
+                {companionError}
+              </div>
+            )}
+
+            {/* Ações de Diagnóstico / Instalação */}
+            <div className="flex flex-wrap items-center gap-2">
+              {onTestController && (
+                <button
+                  type="button"
+                  disabled={testingSlot}
+                  onClick={() => void handleRunTest()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-dc-brand px-3 py-1.5 text-xs font-bold text-white shadow transition hover:bg-dc-brand-hover disabled:opacity-50"
+                  title="Envia gamepad:connect (Slot 1) + pulso de 500ms no botão A direto ao ws://127.0.0.1:8765"
+                >
+                  <Play size={12} className={testingSlot ? 'animate-pulse' : ''} />
+                  <span>{testingSlot ? 'Testando Slot 1...' : 'Testar Controle (Slot 1)'}</span>
+                </button>
+              )}
+
+              {!driverReady && companionConnected && onInstallDriver && (
                 <button
                   type="button"
                   disabled={installingDriver}
                   onClick={onInstallDriver}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-extrabold text-black transition hover:bg-amber-400 disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-extrabold text-black transition hover:bg-amber-400 disabled:opacity-50"
                 >
                   <Wrench size={13} className={installingDriver ? 'animate-spin' : ''} />
-                  <span>{installingDriver ? 'Instalando...' : '⚙️ Instalar Driver de Controle (1 clique)'}</span>
+                  <span>{installingDriver ? 'Instalando...' : '⚙️ Instalar Driver ViGEmBus (1 clique)'}</span>
                 </button>
               )}
 
-              {!hostReady && !companionConnected && !isNativeDesktop && (
+              {!companionConnected && !isNativeDesktop && (
                 <a
                   href={HOST_EXE_URL}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-extrabold text-black transition hover:brightness-110"
                 >
-                  <Download size={13} /> Baixar App (.exe)
+                  <Download size={13} /> Baixar App Desktop (.exe)
                 </a>
               )}
             </div>
-          )}
+
+            {testResult && (
+              <div
+                className={`rounded-lg border px-3 py-2 font-mono text-[11px] leading-snug break-words ${
+                  testResult.ok
+                    ? 'border-emerald-400/50 bg-emerald-950/60 text-emerald-200'
+                    : 'border-rose-400/50 bg-rose-950/60 text-rose-200'
+                }`}
+              >
+                {testResult.message}
+              </div>
+            )}
+          </div>
 
           <div className="space-y-2">
             <div className="flex items-center justify-between text-xs">

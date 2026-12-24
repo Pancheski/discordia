@@ -8,7 +8,7 @@ import type {
   GolfResetEvent,
   GolfStrokeEvent,
   MediaKind,
-  RemotePlayGrant,
+  RemotePlayState,
   RoomSnapshot,
   RpsChoice,
   RpsDuelState,
@@ -26,18 +26,14 @@ const INITIAL_WHEEL: WheelState = {
   options: ['Pizza 🍕', 'Hambúrguer 🍔', 'Sushi 🍣', 'Tacos 🌮'],
   lastSpin: null,
 }
-const IS_ELECTRON = typeof window !== 'undefined' && Boolean(window.electron?.isElectron)
-
-const INITIAL_REMOTE_PLAY: {
-  grant: RemotePlayGrant | null
-  companionConnected: boolean
-  driverReady: boolean
-  installingDriver: boolean
-} = {
+const INITIAL_REMOTE_PLAY: RemotePlayState = {
   grant: null,
-  companionConnected: IS_ELECTRON,
-  driverReady: IS_ELECTRON,
+  companionConnected: false,
+  driverReady: false,
   installingDriver: false,
+  companionError: null,
+  packetsReceived: 0,
+  lastPacketAt: 0,
 }
 
 
@@ -273,6 +269,12 @@ export function useRoom(onKicked?: () => void) {
     () => managerRef.current?.installVigemDriver(),
     [],
   )
+  const testCompanionController = useCallback(async () => {
+    if (!managerRef.current) {
+      return { ok: false, message: 'Entre em uma sala para executar o diagnóstico.' }
+    }
+    return await managerRef.current.testCompanionController()
+  }, [])
 
   // Garante limpeza ao desmontar (ex.: HMR / navegação)
   useEffect(() => {
@@ -350,6 +352,7 @@ export function useRoom(onKicked?: () => void) {
     sendGamepadState,
     connectCompanionBridge,
     installVigemDriver,
+    testCompanionController,
   }
 }
 

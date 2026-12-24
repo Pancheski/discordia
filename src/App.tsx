@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { AlertTriangle, ShieldAlert, X } from 'lucide-react'
+import { AlertTriangle, Download, RefreshCw, ShieldAlert, X } from 'lucide-react'
 import { Lobby } from './components/Lobby'
 import { Modal } from './components/Modal'
 import { RoomPasswordModal } from './components/RoomPasswordModal'
 import { RoomView } from './components/RoomView'
 import { TitleBar } from './components/TitleBar'
 import { Toasts } from './components/Toasts'
+import { useAppUpdater } from './hooks/useAppUpdater'
 import { useRoom } from './hooks/useRoom'
 import { useRoomSignaling } from './hooks/useRoomSignaling'
 import { getPresence } from './lib/presence'
@@ -193,10 +194,90 @@ export default function App() {
   )
 
   const inRoom = snapshot?.status === 'connected'
+  const updater = useAppUpdater()
+  const showUpdateBanner =
+    updater.isElectron &&
+    (updater.state.status === 'available' ||
+      updater.state.status === 'downloading' ||
+      updater.state.status === 'downloaded' ||
+      updater.isErrorVisible)
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-dc-darkest">
       <TitleBar />
+      {showUpdateBanner && (
+        <div className="z-40 flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-[#18191c] px-4 py-2 text-xs text-dc-text shadow-md">
+          {(updater.state.status === 'available' || updater.state.status === 'downloading') && (
+            <>
+              <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                <Download size={15} className="shrink-0 animate-bounce text-dc-brand-soft" />
+                <span className="truncate font-medium text-white">
+                  Baixando atualização{updater.state.version ? ` v${updater.state.version}` : ''}…{' '}
+                  <strong className="font-mono text-dc-brand-soft">{updater.state.percent ?? 0}%</strong>
+                </span>
+                <div className="hidden h-1.5 w-36 overflow-hidden rounded-full bg-white/10 sm:block">
+                  <div
+                    className="h-full bg-dc-brand transition-all duration-200"
+                    style={{ width: `${Math.max(2, updater.state.percent ?? 0)}%` }}
+                  />
+                </div>
+              </div>
+            </>
+          )}
+
+          {updater.state.status === 'downloaded' && (
+            <>
+              <div className="flex min-w-0 items-center gap-2">
+                <RefreshCw size={15} className="shrink-0 text-emerald-400" />
+                <span className="font-semibold text-white">
+                  Nova versão{updater.state.version ? ` v${updater.state.version}` : ''} baixada e pronta para aplicar.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={updater.installUpdate}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-dc-green px-3 py-1.5 text-xs font-extrabold text-white shadow transition hover:brightness-110"
+              >
+                <RefreshCw size={13} />
+                <span>Atualizar e Reiniciar</span>
+              </button>
+            </>
+          )}
+
+          {updater.isErrorVisible && (
+            <>
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <AlertTriangle size={15} className="shrink-0 text-amber-400" />
+                <span className="truncate text-amber-100" title={updater.state.message}>
+                  {updater.state.message || 'Não foi possível concluir a atualização automática.'}
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                {updater.state.manualDownloadUrl && (
+                  <button
+                    type="button"
+                    onClick={() => void updater.openManualDownload(updater.state.manualDownloadUrl)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-dc-brand px-3 py-1 text-[11px] font-bold text-white transition hover:bg-dc-brand-hover"
+                  >
+                    <Download size={12} />
+                    <span>
+                      Baixar Manualmente{updater.state.version ? ` (v${updater.state.version})` : ''}
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={updater.dismissError}
+                  className="rounded p-1 text-dc-muted transition hover:bg-white/10 hover:text-white"
+                  aria-label="Fechar aviso de atualização"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      )}
       {diagnosticError && (
         <div
           role="alert"

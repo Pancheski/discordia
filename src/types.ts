@@ -347,6 +347,34 @@ export interface KeybindShortcuts {
   toggleDeafen: string
 }
 
+export interface RemotePlayState {
+  grant: RemotePlayGrant | null
+  companionConnected: boolean
+  driverReady: boolean
+  installingDriver: boolean
+  companionError: string | null
+  packetsReceived: number
+  lastPacketAt: number
+}
+
+export type AppUpdateStatus =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'downloading'
+  | 'downloaded'
+  | 'up-to-date'
+  | 'error'
+
+export interface AppUpdateState {
+  status: AppUpdateStatus
+  currentVersion: string
+  version?: string
+  percent?: number
+  message?: string
+  manualDownloadUrl?: string
+}
+
 export interface DesktopSourceInfo {
   id: string
   name: string
@@ -362,10 +390,18 @@ export interface ElectronBridge {
   releaseGamepad: (slot?: number) => void
   connectGamepadSlot?: (slot: number) => void
   disconnectGamepadSlot?: (slot: number) => void
+  getCompanionToken?: () => Promise<string>
+  ensureCompanionHost?: () => Promise<boolean>
   minimizeWindow: () => void
   maximizeWindow: () => void
   closeWindow: () => void
   // Auto-Update
+  getAppVersion?: () => Promise<string>
+  checkForUpdates?: () => Promise<AppUpdateState>
+  installUpdate?: () => void
+  getUpdateState?: () => Promise<AppUpdateState>
+  onUpdateState?: (callback: (state: AppUpdateState) => void) => () => void
+  openExternalUrl?: (url: string) => Promise<boolean>
   restartAndInstallUpdate: () => void
   onUpdateAvailable: (callback: (info: { version?: string }) => void) => () => void
   onUpdateDownloaded: (callback: (info: { version?: string }) => void) => () => void

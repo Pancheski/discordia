@@ -15,9 +15,11 @@ import {
   LoaderCircle,
   Lock,
   Plus,
+  RefreshCw,
   Sparkles,
 } from 'lucide-react'
 import { LobbyRooms } from './LobbyRooms'
+import { useAppUpdater } from '../hooks/useAppUpdater'
 import { useActiveRooms } from '../hooks/usePresence'
 import {
   buildRoomLink,
@@ -49,7 +51,8 @@ interface LobbyProps {
 }
 
 export function Lobby({ joining, onJoin, onToast }: LobbyProps) {
-  const isElectron = typeof window !== 'undefined' && Boolean(window.electron?.isElectron)
+  const updater = useAppUpdater()
+  const isElectron = updater.isElectron
   const [nickname, setNickname] = useState(() => safeLocalGet(NICK_KEY) ?? '')
   const [roomName, setRoomName] = useState(() => getRoomFromUrl() || randomRoomName())
   const [isInvited] = useState(() => hasRoomInUrl())
@@ -136,10 +139,28 @@ export function Lobby({ joining, onJoin, onToast }: LobbyProps) {
               </div>
               <div>
                 <h1 className="text-2xl font-extrabold tracking-tight text-dc-header">Discordia</h1>
+                <span className="font-mono text-[10px] text-dc-faint">v{updater.appVersion}</span>
               </div>
             </div>
 
-            {!isElectron && (
+            {isElectron ? (
+              <button
+                type="button"
+                disabled={updater.state.status === 'checking' || updater.state.status === 'downloading'}
+                onClick={() => void updater.checkForUpdates()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-dc-darkest px-2.5 py-1.5 text-[11px] font-semibold text-dc-muted transition hover:border-dc-brand/50 hover:text-white disabled:opacity-50"
+                title="Verificar atualizações do aplicativo"
+              >
+                <RefreshCw size={12} className={updater.state.status === 'checking' ? 'animate-spin' : ''} />
+                <span>
+                  {updater.state.status === 'checking'
+                    ? 'Verificando...'
+                    : updater.state.status === 'up-to-date'
+                      ? 'Atualizado'
+                      : 'Atualizações'}
+                </span>
+              </button>
+            ) : (
               <a
                 href="https://github.com/Pancheski/discordia/releases/latest/download/Discordia-Setup.exe"
                 target="_blank"
